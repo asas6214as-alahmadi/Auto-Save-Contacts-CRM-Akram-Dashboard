@@ -1,12 +1,11 @@
 # ═══════════════════════════════════════════════════════════════════
-#  routers/mobile_api.py — النسخة الكاملة المحدّثة
-#  متوافقة مع: models.py + crud.py + schemas.py + database.py
-#  الإصلاحات:
-#   1) قبول phone و bound_phone معاً في جميع الطلبات
-#   2) تحديث account_id / account_type / bound_phone / recovery_secret_hash
-#   3) تطبيع مقارنة رقم الجوال (+967 مقابل 967)
-#   4) إرجاع recovery_secret_hash و has_recovery_code و recovery_verified
-#      والتحقق الآمن (hmac.compare_digest) في confirm_recover_identity
+#  routers/mobile_api.py — النسخة الكاملة المحدّثة (الإصدار 2)
+#  الإصلاحات الجديدة:
+#   1) connect: try/except + rollback + معالجة IntegrityError (race)
+#   2) _build_subscription_response: _to_iso آمن (لا AttributeError)
+#   3) log_event: لا يُسقط الطلب عند الفشل
+#   4) alias لـ /api/clients/sync (توافق مع التطبيق القديم)
+#   5) logger + traceback لتشخيص 500
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -15,16 +14,21 @@ import uuid as _uuid
 import hashlib
 import json
 import secrets
+import logging
+import traceback
 from typing import Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from ..database import get_db
 from .. import crud, crud_contacts, schemas
 
+
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter(prefix="/api", tags=["Mobile App"])
 
@@ -221,10 +225,6 @@ class RecoveryCodeRequestBody(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=500)
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  ⭐ Pydantic Models — استعادة الهوية بعد الفورمات
-# ═══════════════════════════════════════════════════════════════════
-
 class RecoverIdentityRequest(BaseModel):
     """طلب استعادة الهوية عبر رقم الجوال (مع دعم البريد للتوافق)."""
     email: Optional[str] = None
@@ -304,6 +304,15 @@ def _now_utc() -> datetime:
 
 def _now_ms() -> int:
     return int(_now_utc().timestamp() * 1000)
+
+
+def _to_iso(v) -> Optional[str]:
+    """تحويل آمن لأي قيمة إلى ISO string — يمنع AttributeError على string."""
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.isoformat()
+    return str(v)
 
 
 def _hash_secret(secret: str) -> str:
@@ -399,7 +408,7 @@ def _find_row_by_identity(db: Session, req: ConnectRequest) -> Optional[str]:
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ الدالة الموحدة لبناء استجابة كاملة
+#  ⭐ الدالة الموحدة لبناء استجابة كاملة (محدّثة: _to_iso آمن)
 # ═══════════════════════════════════════════════════════════════════
 
 def _build_subscription_response(
@@ -572,17 +581,60 @@ def _build_subscription_response(
         "enforce_ip_lock": False,
         "prevent_duplicate_per_device": True,
         "app_version": m.get("app_version"),
-        "first_seen": m.get("first_seen").isoformat() if m.get("first_seen") else None,
-        "last_seen": m.get("last_seen").isoformat() if m.get("last_seen") else None,
+        # ✅ آمن: _to_iso بدل .isoformat() المباشر
+        "first_seen": _to_iso(m.get("first_seen")),
+        "last_seen": _to_iso(m.get("last_seen")),
     }
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  Endpoints — الاشتراك
+#  ⭐ Endpoints — الاشتراك (connect محدّث بالكامل)
 # ═══════════════════════════════════════════════════════════════════
 
 @router.post("/subscription/connect", dependencies=[Depends(verify_mobile_key)])
 def connect(req: ConnectRequest, db: Session = Depends(get_db)):
+    """
+    الاتصال بالاشتراك:
+      - يبحث عن صف قائم بالهوية (install_uuid / user_id / email / phone / account_id).
+      - إن وُجد: تحديث شامل.
+      - إن لم يوجد: إنشاء صف DEV-...
+      - يعالج IntegrityError (race condition على الفهارس الفريدة) بإعادة البحث.
+      - log_event لا يُسقط الطلب عند الفشل.
+    """
+    try:
+        return _connect_impl(req, db)
+    except IntegrityError as e:
+        db.rollback()
+        logger.warning("connect IntegrityError: %s", e)
+        # race condition: صف أُنشئ للتوّ — أعد البحث
+        try:
+            code = _find_row_by_identity(db, req)
+        except Exception:
+            code = None
+        if code:
+            return _build_subscription_response(
+                db, code,
+                status_override="connected",
+                message_override="تم الاتصال بنجاح",
+            )
+        raise HTTPException(
+            status_code=409,
+            detail="تعارض في البيانات: account_id أو bound_phone/email مرتبط بكود آخر",
+        )
+    except HTTPException:
+        raise
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("connect SQLAlchemyError: %s\n%s", e, traceback.format_exc())
+        raise HTTPException(status_code=500, detail="خطأ في قاعدة البيانات")
+    except Exception as e:
+        db.rollback()
+        logger.error("connect UNHANDLED: %s\n%s", e, traceback.format_exc())
+        raise HTTPException(status_code=500, detail="خطأ غير متوقع في الخادم")
+
+
+def _connect_impl(req: ConnectRequest, db: Session) -> dict:
+    """التنفيذ الفعلي لـ connect (مفصول لسهولة try/except)."""
     code = _find_row_by_identity(db, req)
     now_ms = _now_ms()
 
@@ -618,7 +670,6 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                 free_contacts_limit = :free_contacts_limit,
                 free_tier_exhausted = :free_tier_exhausted,
                 app_version = :app_version,
-                -- ═══ تحديث الإيميل/الهاتف بشكل إجباري ═══
                 bound_email = CASE
                     WHEN :bound_email IS NOT NULL THEN :bound_email
                     ELSE bound_email
@@ -652,7 +703,6 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                     THEN :user_id
                     ELSE binding_updated_by
                 END,
-                -- ═══ تحديث account_type إذا كان فارغاً أو pending ═══
                 account_type = CASE
                     WHEN :bound_phone IS NOT NULL AND (account_type IS NULL OR account_type IN ('', 'pending'))
                     THEN 'phone'
@@ -662,7 +712,6 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                     THEN :req_account_type
                     ELSE account_type
                 END,
-                -- ═══ تحديث account_id إذا كان فارغاً أو pending ═══
                 account_id = CASE
                     WHEN (account_id IS NULL OR account_id IN ('', 'pending')) AND :bound_phone IS NOT NULL
                     THEN :bound_phone
@@ -772,20 +821,28 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
 
     db.commit()
 
-    crud.log_event(
-        db=db, event_type="DEVICE_CONNECTED", result="success",
-        message="اتصال جهاز جديد",
-        code=code,
-        used_by_user_id=req.user_id,
-        used_ip=req.public_ip,
-        device_model=req.device_model,
-        network_type=req.network_type,
-        metadata={
-            "bound_email": bound_email,
-            "bound_phone": bound_phone,
-            "is_new_code": code.startswith("DEV-"),
-        },
-    )
+    # ✅ log_event لا يُسقط الطلب عند الفشل
+    try:
+        crud.log_event(
+            db=db, event_type="DEVICE_CONNECTED", result="success",
+            message="اتصال جهاز جديد",
+            code=code,
+            used_by_user_id=req.user_id,
+            used_ip=req.public_ip,
+            device_model=req.device_model,
+            network_type=req.network_type,
+            metadata={
+                "bound_email": bound_email,
+                "bound_phone": bound_phone,
+                "is_new_code": code.startswith("DEV-"),
+            },
+        )
+    except Exception as log_err:
+        logger.warning("connect log_event failed (non-fatal): %s", log_err)
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
     return _build_subscription_response(
         db, code,
@@ -905,89 +962,104 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
         else ("phone" if req_phone else ("email" if req_email else None))
     )
 
-    db.execute(text("""
-        UPDATE subscription_codes SET
-            account_id = COALESCE(NULLIF(NULLIF(account_id, ''), 'pending'), :account_id),
-            account_type = COALESCE(NULLIF(NULLIF(account_type, ''), 'pending'), :account_type),
-            recovery_secret_hash = COALESCE(NULLIF(recovery_secret_hash, ''), :recovery_hash),
-            bound_user_id = :user_id,
-            current_user_id = :user_id,
-            bound_ip = :public_ip,
-            bound_email = COALESCE(NULLIF(bound_email, ''), :bound_email),
-            bound_phone = COALESCE(NULLIF(bound_phone, ''), :bound_phone),
-            bound_email_verified_at = CASE
-                WHEN (bound_email IS NULL OR bound_email = '') AND :bound_email IS NOT NULL
-                THEN :now_ms ELSE bound_email_verified_at END,
-            bound_phone_verified_at = CASE
-                WHEN (bound_phone IS NULL OR bound_phone = '') AND :bound_phone IS NOT NULL
-                THEN :now_ms ELSE bound_phone_verified_at END,
-            binding_method = COALESCE(
-                NULLIF(binding_method, ''),
-                CASE WHEN (:bound_email IS NOT NULL OR :bound_phone IS NOT NULL)
-                     THEN 'app_activate' ELSE NULL END
-            ),
-            duration_minutes = COALESCE(NULLIF(duration_minutes, 0), :duration_minutes),
-            plan_label = COALESCE(NULLIF(plan_label, ''), :plan_label),
-            activated_at = COALESCE(activated_at, :now_ms),
-            subscription_started_at = COALESCE(subscription_started_at, :now_ms),
-            subscription_expires_at = COALESCE(subscription_expires_at, :expires_ms),
-            expires_at = COALESCE(expires_at, :expires_ms),
-            device_id = :device_id,
-            android_id = :android_id,
-            install_uuid = :install_uuid,
-            public_ip = :public_ip,
-            local_ip = :local_ip,
-            location_info = :location_info,
-            device_model = :device_model,
-            os_version = :os_version,
-            network_type = :network_type,
-            saved_contacts_count = :saved_contacts_count,
-            app_version = :app_version,
-            is_active = TRUE,
-            is_subscribed = TRUE,
-            account_status = :effective_status,
-            remaining_minutes = CASE
-                WHEN :expires_ms IS NOT NULL
-                THEN GREATEST(0, (:expires_ms - :now_ms) / 60000)
-                ELSE NULL
-            END,
-            identity_version = COALESCE(identity_version, 1) + 1,
-            last_seen_epoch_ms = GREATEST(COALESCE(last_seen_epoch_ms, 0), :now_ms),
-            last_seen = NOW(),
-            updated_at = NOW()
-        WHERE code = :code
-    """), {
-        **req.model_dump(exclude={"bound_email", "bound_phone", "email", "phone", "account_id", "account_type", "recovery_secret_hash"}),
-        "code": code_clean,
-        "now_ms": now_ms,
-        "expires_ms": expires_ms,
-        "duration_minutes": duration_minutes,
-        "plan_label": plan_label,
-        "account_id": effective_account_id,
-        "account_type": effective_account_type,
-        "recovery_hash": recovery_hash,
-        "bound_email": req_email,
-        "bound_phone": req_phone,
-        "effective_status": effective_status,
-    })
-    db.commit()
-
-    crud.log_event(
-        db=db, event_type="CODE_ACTIVATED", result="success",
-        message="تفعيل كود اشتراك بنجاح",
-        account_id=effective_account_id,
-        code=code_clean,
-        used_by_user_id=req.user_id, used_ip=req.public_ip,
-        device_model=req.device_model, network_type=req.network_type,
-        duration_minutes=duration_minutes,
-        expires_at=expires_ms,
-        metadata={
+    try:
+        db.execute(text("""
+            UPDATE subscription_codes SET
+                account_id = COALESCE(NULLIF(NULLIF(account_id, ''), 'pending'), :account_id),
+                account_type = COALESCE(NULLIF(NULLIF(account_type, ''), 'pending'), :account_type),
+                recovery_secret_hash = COALESCE(NULLIF(recovery_secret_hash, ''), :recovery_hash),
+                bound_user_id = :user_id,
+                current_user_id = :user_id,
+                bound_ip = :public_ip,
+                bound_email = COALESCE(NULLIF(bound_email, ''), :bound_email),
+                bound_phone = COALESCE(NULLIF(bound_phone, ''), :bound_phone),
+                bound_email_verified_at = CASE
+                    WHEN (bound_email IS NULL OR bound_email = '') AND :bound_email IS NOT NULL
+                    THEN :now_ms ELSE bound_email_verified_at END,
+                bound_phone_verified_at = CASE
+                    WHEN (bound_phone IS NULL OR bound_phone = '') AND :bound_phone IS NOT NULL
+                    THEN :now_ms ELSE bound_phone_verified_at END,
+                binding_method = COALESCE(
+                    NULLIF(binding_method, ''),
+                    CASE WHEN (:bound_email IS NOT NULL OR :bound_phone IS NOT NULL)
+                         THEN 'app_activate' ELSE NULL END
+                ),
+                duration_minutes = COALESCE(NULLIF(duration_minutes, 0), :duration_minutes),
+                plan_label = COALESCE(NULLIF(plan_label, ''), :plan_label),
+                activated_at = COALESCE(activated_at, :now_ms),
+                subscription_started_at = COALESCE(subscription_started_at, :now_ms),
+                subscription_expires_at = COALESCE(subscription_expires_at, :expires_ms),
+                expires_at = COALESCE(expires_at, :expires_ms),
+                device_id = :device_id,
+                android_id = :android_id,
+                install_uuid = :install_uuid,
+                public_ip = :public_ip,
+                local_ip = :local_ip,
+                location_info = :location_info,
+                device_model = :device_model,
+                os_version = :os_version,
+                network_type = :network_type,
+                saved_contacts_count = :saved_contacts_count,
+                app_version = :app_version,
+                is_active = TRUE,
+                is_subscribed = TRUE,
+                account_status = :effective_status,
+                remaining_minutes = CASE
+                    WHEN :expires_ms IS NOT NULL
+                    THEN GREATEST(0, (:expires_ms - :now_ms) / 60000)
+                    ELSE NULL
+                END,
+                identity_version = COALESCE(identity_version, 1) + 1,
+                last_seen_epoch_ms = GREATEST(COALESCE(last_seen_epoch_ms, 0), :now_ms),
+                last_seen = NOW(),
+                updated_at = NOW()
+            WHERE code = :code
+        """), {
+            **req.model_dump(exclude={"bound_email", "bound_phone", "email", "phone", "account_id", "account_type", "recovery_secret_hash"}),
+            "code": code_clean,
+            "now_ms": now_ms,
+            "expires_ms": expires_ms,
+            "duration_minutes": duration_minutes,
             "plan_label": plan_label,
-            "is_lifetime": is_lifetime,
+            "account_id": effective_account_id,
+            "account_type": effective_account_type,
+            "recovery_hash": recovery_hash,
             "bound_email": req_email,
             "bound_phone": req_phone,
-        },
-    )
+            "effective_status": effective_status,
+        })
+        db.commit()
+    except IntegrityError as e:
+        db.rollback()
+        logger.warning("activate IntegrityError: %s", e)
+        raise HTTPException(
+            status_code=409,
+            detail="تعارض: account_id أو bound_phone/email مرتبط بكود آخر",
+        )
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.error("activate SQLAlchemyError: %s\n%s", e, traceback.format_exc())
+        raise HTTPException(status_code=500, detail="خطأ في قاعدة البيانات")
+
+    try:
+        crud.log_event(
+            db=db, event_type="CODE_ACTIVATED", result="success",
+            message="تفعيل كود اشتراك بنجاح",
+            account_id=effective_account_id,
+            code=code_clean,
+            used_by_user_id=req.user_id, used_ip=req.public_ip,
+            device_model=req.device_model, network_type=req.network_type,
+            duration_minutes=duration_minutes,
+            expires_at=expires_ms,
+            metadata={
+                "plan_label": plan_label,
+                "is_lifetime": is_lifetime,
+                "bound_email": req_email,
+                "bound_phone": req_phone,
+            },
+        )
+    except Exception as log_err:
+        logger.warning("activate log_event failed (non-fatal): %s", log_err)
 
     return _build_subscription_response(
         db, code_clean,
@@ -1076,16 +1148,19 @@ def verify(req: VerifyRequest, db: Session = Depends(get_db)):
             response["status"] = "suspended"
             response["message"] = "الحساب مربوط بجهاز آخر — يرجى الاستعادة"
 
-    crud.log_event(
-        db=db, event_type="SUBSCRIPTION_CHECK",
-        result=("success" if response["valid"] else "failed"),
-        message=response.get("message", ""),
-        code=code_clean,
-        used_by_user_id=req.user_id,
-        used_ip=req.public_ip,
-        remaining_minutes=response.get("remaining_minutes"),
-        expires_at=response.get("expires_at"),
-    )
+    try:
+        crud.log_event(
+            db=db, event_type="SUBSCRIPTION_CHECK",
+            result=("success" if response["valid"] else "failed"),
+            message=response.get("message", ""),
+            code=code_clean,
+            used_by_user_id=req.user_id,
+            used_ip=req.public_ip,
+            remaining_minutes=response.get("remaining_minutes"),
+            expires_at=response.get("expires_at"),
+        )
+    except Exception as log_err:
+        logger.warning("verify log_event failed (non-fatal): %s", log_err)
 
     return response
 
@@ -1271,11 +1346,6 @@ def request_recovery_code(req: RecoveryCodeRequestBody, db: Session = Depends(ge
     dependencies=[Depends(verify_mobile_key)],
 )
 def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db)):
-    """
-    الخطوة 1: البحث عن الهوية القديمة عبر رقم الجوال (مع تطبيع الصيغة).
-    - إن وُجد → يعيد بيانات الاشتراك + confirm_token + recovery_secret_hash.
-    - إن لم يوجد → found=False.
-    """
     now_ms = _now_ms()
     email = _clean_email(req.email)
     phone = _clean_phone(req.phone) or _clean_phone(req.bound_phone)
@@ -1369,7 +1439,11 @@ def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db))
         })
         db.commit()
     except Exception as e:
-        print(f"⚠️ فشل تخزين token: {e}")
+        logger.warning("recover_identity token store failed: %s", e)
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
     return RecoverIdentityResponse(
         found=True,
@@ -1403,9 +1477,6 @@ def confirm_recover_identity(
     req: ConfirmRecoverIdentityRequest,
     db: Session = Depends(get_db),
 ):
-    """
-    الخطوة 2: تأكيد الاستعادة بعد التحقق من confirm_token ومطابقة recovery_secret_hash.
-    """
     now_ms = _now_ms()
 
     token_hash = hashlib.sha256(req.confirm_token.strip().encode("utf-8")).hexdigest()
@@ -1516,23 +1587,26 @@ def confirm_recover_identity(
                 "real_code": code,
             })
             db.commit()
-        except Exception:
-            pass
+        except Exception as del_err:
+            logger.warning("cleanup DEV- rows failed: %s", del_err)
 
-    crud.log_event(
-        db=db, event_type="IDENTITY_RECOVERED", result="success",
-        message=f"استعادة الهوية: {old_user_id} → {req.current_user_id}",
-        account_id=m.get("account_id"),
-        code=code,
-        used_by_user_id=req.current_user_id,
-        used_ip=req.public_ip,
-        device_model=req.device_model,
-        network_type=req.network_type,
-        metadata={
-            "old_user_id": old_user_id,
-            "new_user_id": req.current_user_id,
-        },
-    )
+    try:
+        crud.log_event(
+            db=db, event_type="IDENTITY_RECOVERED", result="success",
+            message=f"استعادة الهوية: {old_user_id} → {req.current_user_id}",
+            account_id=m.get("account_id"),
+            code=code,
+            used_by_user_id=req.current_user_id,
+            used_ip=req.public_ip,
+            device_model=req.device_model,
+            network_type=req.network_type,
+            metadata={
+                "old_user_id": old_user_id,
+                "new_user_id": req.current_user_id,
+            },
+        )
+    except Exception as log_err:
+        logger.warning("confirm_recover log_event failed (non-fatal): %s", log_err)
 
     try:
         db.execute(
@@ -1540,8 +1614,8 @@ def confirm_recover_identity(
             {"id": token_row.id},
         )
         db.commit()
-    except Exception:
-        pass
+    except Exception as del_err:
+        logger.warning("delete token row failed: %s", del_err)
 
     return ConfirmRecoverIdentityResponse(
         success=True,
@@ -1619,5 +1693,39 @@ def bulk_sync_contacts(
     db: Session = Depends(get_db),
 ):
     items = [c.model_dump() for c in payload.contacts]
+    added = crud_contacts.bulk_add_contacts(db, device_id, items)
+    return {"device_id": device_id, "added": added}
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⭐ Alias — توافق مع التطبيق القديم (كان يستدعي /api/clients/sync)
+# ═══════════════════════════════════════════════════════════════════
+
+@router.post("/clients/sync", dependencies=[Depends(verify_mobile_key)])
+def clients_sync_alias(payload: dict, db: Session = Depends(get_db)):
+    """
+    Alias قديم لـ /users/{device_id}/contacts/sync.
+    التطبيق المحمول القديم كان يستدعي /api/clients/sync مباشرة.
+    Body: { "device_id": "...", "contacts": [ ... ] }
+    """
+    device_id = (payload.get("device_id") or payload.get("user_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id مطلوب")
+
+    contacts_raw = payload.get("contacts") or []
+    if not isinstance(contacts_raw, list):
+        raise HTTPException(status_code=400, detail="contacts يجب أن تكون قائمة")
+
+    items = []
+    for c in contacts_raw:
+        if isinstance(c, dict):
+            items.append({
+                "name": c.get("name"),
+                "phone": c.get("phone"),
+                "email": c.get("email"),
+                "notes": c.get("notes"),
+                "account_id": c.get("account_id"),
+            })
+
     added = crud_contacts.bulk_add_contacts(db, device_id, items)
     return {"device_id": device_id, "added": added}

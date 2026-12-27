@@ -1,8 +1,8 @@
 # ═══════════════════════════════════════════════════════════════════
-#  database.py — النسخة الكاملة (PostgreSQL)
+#  database.py — النسخة الكاملة (PostgreSQL) — محدّثة
 #  يشمل: الاتصال + create_all + ترحيل أعمدة الربط/الاستعادة/التدقيق
 #         + الفهارس الفريدة + backfill + إصلاح contacts
-#         + فهرس فريد على account_id (جديد)
+#         + فهرس فريد على account_id (خام + مُطبَّع)
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -129,12 +129,44 @@ _SUBSCRIPTION_COLUMN_MIGRATIONS = [
     """,
 
     # ═══════════════════════════════════════════════════════
-    #  جديد — فهرس فريد على account_id (معرّف واحد = كود واحد)
+    #  فهرس فريد على account_id (خام)
     # ═══════════════════════════════════════════════════════
     """
     CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_account_id
     ON subscription_codes(account_id)
     WHERE account_id IS NOT NULL AND account_id <> ''
+    """,
+
+    # ═══════════════════════════════════════════════════════
+    #  ⭐ جديد: فهرس فريد على account_id المُطبَّع
+    #  يمنع التعارض بين '+967...' و '967...' و '967 ...'
+    # ═══════════════════════════════════════════════════════
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_account_id_norm
+    ON subscription_codes(
+        LOWER(REPLACE(REPLACE(REPLACE(account_id, '+', ''), ' ', ''), '-', ''))
+    )
+    WHERE account_id IS NOT NULL AND account_id <> '' AND account_id <> 'pending'
+    """,
+
+    # ═══════════════════════════════════════════════════════
+    #  ⭐ جديد: فهرس فريد على bound_phone المُطبَّع
+    # ═══════════════════════════════════════════════════════
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_bound_phone_norm
+    ON subscription_codes(
+        REPLACE(REPLACE(REPLACE(bound_phone, '+', ''), ' ', ''), '-', '')
+    )
+    WHERE bound_phone IS NOT NULL AND bound_phone <> ''
+    """,
+
+    # ═══════════════════════════════════════════════════════
+    #  ⭐ جديد: فهرس فريد على bound_email (lower)
+    # ═══════════════════════════════════════════════════════
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_bound_email_lower
+    ON subscription_codes(LOWER(bound_email))
+    WHERE bound_email IS NOT NULL AND bound_email <> ''
     """,
 ]
 

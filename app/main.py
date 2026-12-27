@@ -1,7 +1,11 @@
 # ═══════════════════════════════════════════════════════════════════
-#  main.py — النسخة النهائية المنظّفة
+#  main.py — النسخة النهائية المنظّفة (محدّثة)
 #  يشمل: المسارات العامة فقط (الاشتراكات، الأجهزة، التصدير، الإحصاءات)
 #  مسارات الإدارة في routers/admin.py
+#  التحديثات:
+#   - معالج Exception عام مع traceback (لكشف أخطاء 500 غير المعالجة)
+#   - معالج IntegrityError → 409 مع رسالة واضحة
+#   - تسجيل الأخطاء عبر logger
 # ═══════════════════════════════════════════════════════════════════
 
 from contextlib import asynccontextmanager
@@ -12,7 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError, IntegrityError
 from sqlalchemy import text
 from typing import List, Optional
 import asyncio
@@ -20,11 +24,16 @@ import secrets
 import string
 import io
 import csv
+import logging
+import traceback
 
 from . import schemas, crud, crud_contacts
 from .database import get_db, init_db, check_db_connection
 from .routers import mobile_api, admin
 from .models import Subscription as SubscriptionModel
+
+
+logger = logging.getLogger("uvicorn.error")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -61,6 +70,7 @@ templates = Jinja2Templates(directory="templates")
 
 @app.exception_handler(OperationalError)
 async def db_operational_error_handler(request: Request, exc: OperationalError):
+    logger.error("OperationalError on %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={
@@ -71,8 +81,22 @@ async def db_operational_error_handler(request: Request, exc: OperationalError):
     )
 
 
+@app.exception_handler(IntegrityError)
+async def db_integrity_error_handler(request: Request, exc: IntegrityError):
+    logger.warning("IntegrityError on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "error": "integrity_conflict",
+            "message": "تعارض في البيانات: قيمة فريدة (account_id / bound_phone / bound_email) مرتبطة بكود آخر.",
+            "details": str(exc.orig) if hasattr(exc, "orig") else str(exc),
+        },
+    )
+
+
 @app.exception_handler(SQLAlchemyError)
 async def db_sqlalchemy_error_handler(request: Request, exc: SQLAlchemyError):
+    logger.error("SQLAlchemyError on %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={
@@ -120,6 +144,25 @@ async def value_error_handler(request: Request, exc: ValueError):
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
         content={"error": "bad_request", "message": code},
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⭐ معالج عام لكل الاستثناءات غير المعالجة (يكشف سبب 500 الحقيقي)
+# ═══════════════════════════════════════════════════════════════════
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.error(
+        "UNHANDLED on %s %s: %s\n%s",
+        request.method, request.url.path, exc, traceback.format_exc(),
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": "internal_error",
+            "message": "خطأ غير متوقع في الخادم.",
+        },
     )
 
 
@@ -440,13 +483,21 @@ def rename_subscription_full(
                 ip_address=None,
                 metadata_json=None,
             )
-        except Exception:
-            pass
+        except Exception as audit_err:
+            logger.warning("rename audit failed: %s", audit_err)
 
         return new_row
 
+    except IntegrityError as e:
+        db.rollback()
+        logger.warning("rename IntegrityError: %s", e)
+        raise HTTPException(
+            status_code=409,
+            detail="تعارض في البيانات أثناء التبديل (account_id/phone/email مرتبط بكود آخر)",
+        )
     except Exception as e:
         db.rollback()
+        logger.error("rename failed: %s\n%s", e, traceback.format_exc())
         raise HTTPException(status_code=500, detail=f"فشل تبديل الكود: {str(e)}")
 
 
