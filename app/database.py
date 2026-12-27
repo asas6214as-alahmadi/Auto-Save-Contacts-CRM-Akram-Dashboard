@@ -1,9 +1,8 @@
 # ═══════════════════════════════════════════════════════════════════
-#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 5
+#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 6
 #  الجديد:
-#   - _dedupe_account_id() قبل إنشاء ux_sub_account_id
-#   - _dedupe_bound_phone() بمنطق موحّد (يطابق _normalize_phones)
-#   - ON UPDATE CASCADE لـ code_usage_logs (من الإصدار 4)
+#   - ON UPDATE CASCADE لـ admin_audit_log_target_code_fkey
+#   - backfill account_id آمن (يتجنب التعارض مع NOT EXISTS)
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -267,7 +266,7 @@ _BINDING_OTPS_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  جدول admin_audit_log
+#  جدول admin_audit_log — ⭐ ON UPDATE CASCADE
 # ═══════════════════════════════════════════════════════════════════
 
 _ADMIN_AUDIT_MIGRATIONS = [
@@ -276,7 +275,7 @@ _ADMIN_AUDIT_MIGRATIONS = [
         id SERIAL PRIMARY KEY,
         admin_id VARCHAR(120) NOT NULL,
         action VARCHAR(48) NOT NULL,
-        target_code VARCHAR REFERENCES subscription_codes(code) ON DELETE SET NULL,
+        target_code VARCHAR REFERENCES subscription_codes(code) ON DELETE SET NULL ON UPDATE CASCADE,
         target_account_id VARCHAR(190),
         field_name VARCHAR(64),
         old_value TEXT,
@@ -286,6 +285,13 @@ _ADMIN_AUDIT_MIGRATIONS = [
         metadata_json TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
+    """,
+    # ⭐ ترحيل FK القديم (ON DELETE SET NULL فقط) إلى ON UPDATE CASCADE
+    "ALTER TABLE admin_audit_log DROP CONSTRAINT IF EXISTS admin_audit_log_target_code_fkey",
+    """
+    ALTER TABLE admin_audit_log ADD CONSTRAINT admin_audit_log_target_code_fkey
+    FOREIGN KEY (target_code) REFERENCES subscription_codes(code)
+    ON DELETE SET NULL ON UPDATE CASCADE
     """,
     "CREATE INDEX IF NOT EXISTS ix_admin_audit_admin ON admin_audit_log(admin_id)",
     "CREATE INDEX IF NOT EXISTS ix_admin_audit_action ON admin_audit_log(action)",
@@ -432,7 +438,7 @@ _PHONE_NORMALIZATION_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ترحيل بيانات قديمة (backfill)
+#  ⭐ ترحيل بيانات قديمة (backfill) — account_id آمن
 # ═══════════════════════════════════════════════════════════════════
 
 _DATA_BACKFILL_MIGRATIONS = [
@@ -441,10 +447,17 @@ _DATA_BACKFILL_MIGRATIONS = [
     SET current_user_id = bound_user_id
     WHERE current_user_id IS NULL AND bound_user_id IS NOT NULL
     """,
+    # ⭐ backfill account_id مع تجنب التعارض
     """
-    UPDATE subscription_codes
-    SET account_id = bound_user_id
-    WHERE account_id IS NULL AND bound_user_id IS NOT NULL
+    UPDATE subscription_codes sc
+    SET account_id = sc.bound_user_id
+    WHERE sc.account_id IS NULL
+      AND sc.bound_user_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM subscription_codes other
+          WHERE other.code <> sc.code
+            AND other.account_id = sc.bound_user_id
+      )
     """,
     """
     UPDATE subscription_codes
