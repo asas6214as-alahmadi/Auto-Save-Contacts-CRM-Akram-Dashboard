@@ -1,9 +1,9 @@
 # ═══════════════════════════════════════════════════════════════════
-#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 4
+#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 5
 #  الجديد:
-#   - ON UPDATE CASCADE لـ code_usage_logs_code_fkey
-#   - _dedupe_bound_phone() قبل توحيد bound_phone (يحل UniqueViolation)
-#   - ON UPDATE CASCADE لـ recovery_codes و binding_otps (من الإصدار 3)
+#   - _dedupe_account_id() قبل إنشاء ux_sub_account_id
+#   - _dedupe_bound_phone() بمنطق موحّد (يطابق _normalize_phones)
+#   - ON UPDATE CASCADE لـ code_usage_logs (من الإصدار 4)
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -296,26 +296,83 @@ _ADMIN_AUDIT_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ dedupe bound_phone — يحل UniqueViolation قبل التوحيد
-#  الاستراتيجية: الاحتفاظ بالصف الأقدم، وإفراغ bound_phone من الباقي
-#  (لا حذف صفوف — فقط إزالة الربط المكرر)
+#  ⭐ dedupe account_id — يحل فشل ux_sub_account_id
 # ═══════════════════════════════════════════════════════════════════
 
-def _dedupe_bound_phone() -> bool:
+def _dedupe_account_id() -> bool:
     """
-    يفحص التكرارات في bound_phone (بعد التطبيع).
+    يفحص التكرارات في account_id.
     عند وجود تكرار:
-      - يحتفظ بالصف الأقدم (created_at الأصغر) كما هو.
-      - يفرّغ bound_phone من الصفوف الأخرى (bound_phone = NULL).
-    هذا يحل UniqueViolation دون حذف أي اشتراك.
+      - يحتفظ بالصف الأقدم (created_at الأصغر).
+      - يفرّغ account_id من الصفوف الأخرى (account_id = NULL).
     """
     if engine is None:
         return False
     try:
         with engine.connect() as conn:
             duplicates = conn.execute(text("""
-                SELECT REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') AS norm,
+                SELECT LOWER(account_id) AS norm,
                        ARRAY_AGG(code ORDER BY created_at ASC, code ASC) AS codes
+                FROM subscription_codes
+                WHERE account_id IS NOT NULL
+                  AND account_id <> ''
+                  AND account_id <> 'pending'
+                GROUP BY 1
+                HAVING COUNT(*) > 1
+            """)).fetchall()
+
+            if not duplicates:
+                logger.info("✅ لا توجد تكرارات في account_id")
+                return True
+
+            for norm, codes in duplicates:
+                keep_code = codes[0]
+                to_clear = codes[1:]
+                logger.warning(
+                    f"⚠️ تكرار account_id '{norm}': الاحتفاظ بـ '{keep_code}'، "
+                    f"إفراغ account_id من: {to_clear}"
+                )
+                for code in to_clear:
+                    conn.execute(text("""
+                        UPDATE subscription_codes
+                        SET account_id = NULL, updated_at = NOW()
+                        WHERE code = :c
+                    """), {"c": code})
+                    conn.commit()
+                    logger.info(f"🧹 أُفرغ account_id من الصف: {code}")
+
+            logger.info("✅ dedupe account_id")
+            return True
+    except Exception as e:
+        logger.error(f"❌ فشل dedupe account_id: {e}")
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⭐ dedupe bound_phone — بمنطق موحّد (يطابق _normalize_phones)
+# ═══════════════════════════════════════════════════════════════════
+
+def _dedupe_bound_phone() -> bool:
+    """
+    يفحص التكرارات في bound_phone بعد التطبيع الكامل (مطابق لـ _normalize_phones).
+    عند وجود تكرار:
+      - يحتفظ بالصف الأقدم (created_at الأصغر).
+      - يفرّغ bound_phone من الصفوف الأخرى.
+    """
+    if engine is None:
+        return False
+    try:
+        with engine.connect() as conn:
+            duplicates = conn.execute(text("""
+                SELECT
+                    CASE
+                        WHEN REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') LIKE '967%'
+                            THEN '+' || REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g')
+                        WHEN REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') LIKE '0%'
+                            THEN '+967' || SUBSTRING(REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') FROM 2)
+                        ELSE '+967' || REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g')
+                    END AS norm,
+                    ARRAY_AGG(code ORDER BY created_at ASC, code ASC) AS codes
                 FROM subscription_codes
                 WHERE bound_phone IS NOT NULL AND bound_phone <> ''
                 GROUP BY 1
@@ -336,8 +393,7 @@ def _dedupe_bound_phone() -> bool:
                 for code in to_clear:
                     conn.execute(text("""
                         UPDATE subscription_codes
-                        SET bound_phone = NULL,
-                            bound_phone_verified_at = NULL,
+                        SET bound_phone = NULL, bound_phone_verified_at = NULL,
                             updated_at = NOW()
                         WHERE code = :c
                     """), {"c": code})
@@ -352,7 +408,7 @@ def _dedupe_bound_phone() -> bool:
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ ترحيل توحيد bound_phone (بعد dedupe)
+#  ترحيل توحيد bound_phone (بعد dedupe)
 # ═══════════════════════════════════════════════════════════════════
 
 _PHONE_NORMALIZATION_MIGRATIONS = [
@@ -531,20 +587,22 @@ def init_db(max_retries: int = 10, delay: int = 3) -> bool:
                 Base.metadata.create_all(bind=engine)
                 logger.info("✅ تم الاتصال بقاعدة البيانات وإنشاء الجداول")
 
-                # ترتيب التنفيذ مهم:
-                # 1) أعمدة subscription_codes أولاً
+                # ⭐ ترتيب التنفيذ مهم:
+                # 1) dedupe account_id قبل إنشاء ux_sub_account_id
+                _dedupe_account_id()
+                # 2) أعمدة subscription_codes (يشمل إنشاء الفهارس الفريدة)
                 _ensure_subscription_columns()
-                # 2) dedupe bound_phone قبل التوحيد (يحل UniqueViolation)
+                # 3) dedupe bound_phone (بالمنطق الموحّد)
                 _dedupe_bound_phone()
-                # 3) توحيد bound_phone
+                # 4) توحيد bound_phone
                 _normalize_phones()
-                # 4) بقية الجداول
+                # 5) بقية الجداول
                 _ensure_usage_log_columns()
                 _ensure_contacts_table()
                 _ensure_recovery_codes_table()
                 _ensure_binding_otps_table()
                 _ensure_admin_audit_table()
-                # 5) backfill
+                # 6) backfill
                 _backfill_data()
 
                 return True

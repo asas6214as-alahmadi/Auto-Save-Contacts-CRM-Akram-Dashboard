@@ -1,9 +1,8 @@
 # ═══════════════════════════════════════════════════════════════════
-#  main.py — النسخة النهائية (الإصدار 4)
+#  main.py — النسخة النهائية (الإصدار 5)
 #  الجديد:
-#   - rename_subscription_full: UPDATE مباشر مع fallback
-#     (إذا فشل UPDATE بسبب FK على code_usage_logs، يُستخدم التسلسل الاحتياطي)
-#   - فحص مسبق للتعارض في bound_phone / bound_email / account_id
+#   - rename: يحذف/يفرغ التكرارات (bound_phone/email/account_id) قبل UPDATE
+#   - update_subscription: getattr(sub, "account_id", None) لحل AttributeError
 #   - معالجات IntegrityError / Exception عامة
 # ═══════════════════════════════════════════════════════════════════
 
@@ -23,6 +22,7 @@ import secrets
 import string
 import io
 import csv
+import json
 import logging
 import traceback
 
@@ -274,8 +274,10 @@ def create_subscription(sub: schemas.SubscriptionCreate, db: Session = Depends(g
 
 @app.put("/api/subscriptions/{code}", response_model=schemas.SubscriptionResponse)
 def update_subscription(code: str, sub: schemas.SubscriptionUpdate, db: Session = Depends(get_db)):
-    if sub.account_id:
-        account_id_norm = sub.account_id.strip()
+    # ⭐ getattr بدل sub.account_id (SubscriptionUpdate لا يحتوي account_id)
+    account_id = getattr(sub, "account_id", None)
+    if account_id:
+        account_id_norm = account_id.strip()
         code_norm = code.strip().upper()
         conflict = (
             db.query(SubscriptionModel)
@@ -334,8 +336,78 @@ def regenerate_subscription_code(code: str, db: Session = Depends(get_db)):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ تبديل كود الاشتراك — UPDATE مباشر + fallback
+#  ⭐ تبديل كود الاشتراك — يحذف/يفرغ التكرارات قبل UPDATE
 # ═══════════════════════════════════════════════════════════════════
+
+def _delete_duplicate_row(db: Session, dup_code: str, old_norm: str, reason: str) -> None:
+    """
+    يحذف صفاً مكرراً (مع تسجيل بياناته في log).
+    يحذف السجلات المرتبطة أولاً لتجنب FK.
+    """
+    dup_row = db.execute(text("""
+        SELECT code, account_id, bound_phone, bound_email, user_fullname,
+               account_status, subscription_expires_at, remaining_minutes,
+               restore_count, notes, created_at
+        FROM subscription_codes WHERE code = :c
+    """), {"c": dup_code}).fetchone()
+
+    if dup_row:
+        logger.warning(
+            f"🗑️ حذف صف مكرر ({reason}): {dup_code} | "
+            f"account_id={dup_row.account_id} | "
+            f"bound_phone={dup_row.bound_phone} | "
+            f"bound_email={dup_row.bound_email} | "
+            f"fullname={dup_row.user_fullname} | "
+            f"expires={dup_row.subscription_expires_at} | "
+            f"restore_count={dup_row.restore_count}"
+        )
+
+    # احذف السجلات المرتبطة أولاً
+    db.execute(text("DELETE FROM recovery_codes WHERE code = :c"), {"c": dup_code})
+    db.execute(text("DELETE FROM binding_otps WHERE code = :c"), {"c": dup_code})
+    db.execute(text("DELETE FROM code_usage_logs WHERE code = :c"), {"c": dup_code})
+    db.execute(text("DELETE FROM admin_audit_log WHERE target_code = :c"), {"c": dup_code})
+    db.execute(text("DELETE FROM subscription_codes WHERE code = :c"), {"c": dup_code})
+
+
+def _clear_duplicate_field(db: Session, dup_code: str, field: str, reason: str) -> None:
+    """
+    يفرّغ حقلاً مكرراً (bound_phone / bound_email / account_id) من صف آخر
+    دون حذف الاشتراك. أكثر أماناً من الحذف.
+    """
+    dup_row = db.execute(text("""
+        SELECT code, account_id, bound_phone, bound_email, user_fullname
+        FROM subscription_codes WHERE code = :c
+    """), {"c": dup_code}).fetchone()
+
+    if dup_row:
+        logger.warning(
+            f"🧹 إفراغ {field} ({reason}): {dup_code} | "
+            f"account_id={dup_row.account_id} | "
+            f"bound_phone={dup_row.bound_phone} | "
+            f"bound_email={dup_row.bound_email} | "
+            f"fullname={dup_row.user_fullname}"
+        )
+
+    if field == "bound_phone":
+        db.execute(text("""
+            UPDATE subscription_codes
+            SET bound_phone = NULL, bound_phone_verified_at = NULL, updated_at = NOW()
+            WHERE code = :c
+        """), {"c": dup_code})
+    elif field == "bound_email":
+        db.execute(text("""
+            UPDATE subscription_codes
+            SET bound_email = NULL, bound_email_verified_at = NULL, updated_at = NOW()
+            WHERE code = :c
+        """), {"c": dup_code})
+    elif field == "account_id":
+        db.execute(text("""
+            UPDATE subscription_codes
+            SET account_id = NULL, updated_at = NOW()
+            WHERE code = :c
+        """), {"c": dup_code})
+
 
 @app.post("/api/subscriptions/{old_code}/rename", response_model=schemas.SubscriptionResponse)
 def rename_subscription_full(
@@ -345,15 +417,17 @@ def rename_subscription_full(
 ):
     """
     تبديل كود الاشتراك:
-      - UPDATE مباشر على subscription_codes.code
-      - recovery_codes / binding_otps تتبع تلقائياً (ON UPDATE CASCADE)
-      - code_usage_logs: إذا كان ON UPDATE CASCADE مطبقاً → يتبع تلقائياً
-        وإلا → يُستخدم fallback (حفظ/حذف/إعادة إدراج)
-      - فحص مسبق للتعارض في bound_phone / bound_email / account_id
-    Body: { "new_code": "ABC-1234-XYZ9" }
+      1) افحص التكرارات في bound_phone / bound_email / account_id.
+      2) لكل تكرار: احذف الصف المكرر إذا كان DEV-... (مؤقت)،
+         أو أفرغ الحقل منه إذا كان كوداً حقيقياً (أكثر أماناً).
+      3) UPDATE subscription_codes.code (مع fallback لـ code_usage_logs).
+      4) الجداول المرتبطة تتبع تلقائياً (ON UPDATE CASCADE).
+    Body: { "new_code": "ABC-1234-XYZ9", "delete_duplicates": true }
     """
     old_norm = (old_code or "").strip().upper()
     new_norm = (payload.get("new_code") or "").strip().upper()
+    # ⭐ خيار: حذف التكرارات (افتراضي: True)
+    delete_duplicates = payload.get("delete_duplicates", True)
 
     if not old_norm:
         raise HTTPException(status_code=400, detail="الكود القديم مطلوب")
@@ -369,53 +443,68 @@ def rename_subscription_full(
     if crud.get_subscription(db, new_norm) is not None:
         raise HTTPException(status_code=409, detail=f"الكود الجديد '{new_norm}' مستخدم بالفعل")
 
-    # ⭐ فحص مسبق للتعارض
-    if old_sub.bound_phone:
-        conflict = db.execute(text("""
-            SELECT code FROM subscription_codes
-            WHERE code <> :old
-              AND bound_phone IS NOT NULL
-              AND REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') =
-                  REGEXP_REPLACE(:phone, '[^0-9]', '', 'g')
-            LIMIT 1
-        """), {"old": old_norm, "phone": old_sub.bound_phone}).fetchone()
-        if conflict:
-            raise HTTPException(
-                status_code=409,
-                detail=f"الرقم '{old_sub.bound_phone}' مرتبط بالفعل بالكود '{conflict[0]}' — احذف/عدّل الكود الآخر أولاً",
-            )
-
-    if old_sub.bound_email:
-        conflict = db.execute(text("""
-            SELECT code FROM subscription_codes
-            WHERE code <> :old
-              AND LOWER(bound_email) = LOWER(:email)
-            LIMIT 1
-        """), {"old": old_norm, "email": old_sub.bound_email}).fetchone()
-        if conflict:
-            raise HTTPException(
-                status_code=409,
-                detail=f"البريد '{old_sub.bound_email}' مرتبط بالفعل بالكود '{conflict[0]}'",
-            )
-
-    if old_sub.account_id and old_sub.account_id not in ("", "pending"):
-        conflict = db.execute(text("""
-            SELECT code FROM subscription_codes
-            WHERE code <> :old
-              AND account_id IS NOT NULL
-              AND account_id <> ''
-              AND account_id <> 'pending'
-              AND LOWER(account_id) = LOWER(:acct)
-            LIMIT 1
-        """), {"old": old_norm, "acct": old_sub.account_id}).fetchone()
-        if conflict:
-            raise HTTPException(
-                status_code=409,
-                detail=f"المعرّف '{old_sub.account_id}' مرتبط بالفعل بالكود '{conflict[0]}'",
-            )
-
     try:
-        # ⭐ محاولة 1: UPDATE مباشر (يعتمد على ON UPDATE CASCADE)
+        # ⭐ الخطوة 1: افحص التكرارات
+        duplicate_phones = []
+        duplicate_emails = []
+        duplicate_accounts = []
+
+        if old_sub.bound_phone:
+            rows = db.execute(text("""
+                SELECT code FROM subscription_codes
+                WHERE code <> :old
+                  AND bound_phone IS NOT NULL
+                  AND REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') =
+                      REGEXP_REPLACE(:phone, '[^0-9]', '', 'g')
+            """), {"old": old_norm, "phone": old_sub.bound_phone}).fetchall()
+            duplicate_phones = [r[0] for r in rows]
+
+        if old_sub.bound_email:
+            rows = db.execute(text("""
+                SELECT code FROM subscription_codes
+                WHERE code <> :old
+                  AND LOWER(bound_email) = LOWER(:email)
+            """), {"old": old_norm, "email": old_sub.bound_email}).fetchall()
+            duplicate_emails = [r[0] for r in rows]
+
+        if old_sub.account_id and old_sub.account_id not in ("", "pending"):
+            rows = db.execute(text("""
+                SELECT code FROM subscription_codes
+                WHERE code <> :old
+                  AND account_id IS NOT NULL
+                  AND account_id <> ''
+                  AND account_id <> 'pending'
+                  AND LOWER(account_id) = LOWER(:acct)
+            """), {"old": old_norm, "acct": old_sub.account_id}).fetchall()
+            duplicate_accounts = [r[0] for r in rows]
+
+        # ⭐ الخطوة 2: عالج التكرارات
+        handled = []
+        for dup_code in duplicate_phones:
+            if delete_duplicates and dup_code.startswith("DEV-"):
+                _delete_duplicate_row(db, dup_code, old_norm, "bound_phone")
+                handled.append(f"deleted:{dup_code}")
+            else:
+                _clear_duplicate_field(db, dup_code, "bound_phone", "bound_phone")
+                handled.append(f"cleared:{dup_code}")
+
+        for dup_code in duplicate_emails:
+            if delete_duplicates and dup_code.startswith("DEV-"):
+                _delete_duplicate_row(db, dup_code, old_norm, "bound_email")
+                handled.append(f"deleted:{dup_code}")
+            else:
+                _clear_duplicate_field(db, dup_code, "bound_email", "bound_email")
+                handled.append(f"cleared:{dup_code}")
+
+        for dup_code in duplicate_accounts:
+            if delete_duplicates and dup_code.startswith("DEV-"):
+                _delete_duplicate_row(db, dup_code, old_norm, "account_id")
+                handled.append(f"deleted:{dup_code}")
+            else:
+                _clear_duplicate_field(db, dup_code, "account_id", "account_id")
+                handled.append(f"cleared:{dup_code}")
+
+        # ⭐ الخطوة 3: UPDATE الكود (مع fallback لـ code_usage_logs)
         try:
             db.execute(
                 text("UPDATE subscription_codes SET code = :new, updated_at = NOW() WHERE code = :old"),
@@ -423,28 +512,20 @@ def rename_subscription_full(
             )
             db.commit()
         except IntegrityError as fk_err:
-            # ⭐ fallback: FK على code_usage_logs لم يُطبَّق بعد
-            # التسلسل: احفظ logs → احذفها → UPDATE → أعد إدراجها
             db.rollback()
             logger.warning("rename: fallback due to FK: %s", fk_err)
 
-            # 1) احفظ صفوف code_usage_logs
             logs = db.execute(
                 text("SELECT * FROM code_usage_logs WHERE code = :old"),
                 {"old": old_norm},
             ).fetchall()
             log_dicts = [dict(r._mapping) for r in logs]
 
-            # 2) احذفها
             db.execute(text("DELETE FROM code_usage_logs WHERE code = :old"), {"old": old_norm})
-
-            # 3) UPDATE subscription_codes
             db.execute(
                 text("UPDATE subscription_codes SET code = :new, updated_at = NOW() WHERE code = :old"),
                 {"new": new_norm, "old": old_norm},
             )
-
-            # 4) أعد إدراجها بالكود الجديد
             for ld in log_dicts:
                 ld["code"] = new_norm
                 cols = ", ".join(ld.keys())
@@ -470,22 +551,18 @@ def rename_subscription_full(
                 field_name="code",
                 old_value=old_norm,
                 new_value=new_norm,
-                reason="تبديل كود الاشتراك من اللوحة",
+                reason=f"تبديل الكود (تكرارات: {handled})" if handled else "تبديل الكود",
                 ip_address=None,
-                metadata_json=None,
+                metadata_json=json.dumps({
+                    "deleted_duplicates": duplicate_phones + duplicate_emails + duplicate_accounts,
+                    "handled": handled,
+                }) if handled else None,
             )
         except Exception as audit_err:
             logger.warning("rename audit failed: %s", audit_err)
 
         return new_sub
 
-    except IntegrityError as e:
-        db.rollback()
-        logger.warning("rename IntegrityError: %s", e)
-        raise HTTPException(
-            status_code=409,
-            detail="تعارض في البيانات أثناء التبديل (account_id/phone/email مرتبط بكود آخر)",
-        )
     except HTTPException:
         db.rollback()
         raise
