@@ -1,11 +1,9 @@
 # ═══════════════════════════════════════════════════════════════════
-#  routers/mobile_api.py — النسخة الكاملة المحدّثة (الإصدار 2)
-#  الإصلاحات الجديدة:
-#   1) connect: try/except + rollback + معالجة IntegrityError (race)
-#   2) _build_subscription_response: _to_iso آمن (لا AttributeError)
-#   3) log_event: لا يُسقط الطلب عند الفشل
-#   4) alias لـ /api/clients/sync (توافق مع التطبيق القديم)
-#   5) logger + traceback لتشخيص 500
+#  routers/mobile_api.py — الإصدار 3
+#  الجديد:
+#   - _normalize_phone: توحيد صيغة الرقم (+967...) قبل التخزين
+#   - warning عند تعارض bound_phone/email في connect
+#   - alias /api/clients/sync
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -70,7 +68,6 @@ class ConnectRequest(BaseModel):
     active_code: Optional[str] = None
     app_version: str = "1.0"
 
-    # ═══ الحقول الزمنية ═══
     elapsed_minutes: Optional[int] = None
     elapsed_seconds: Optional[int] = None
     remaining_minutes: Optional[int] = None
@@ -78,7 +75,6 @@ class ConnectRequest(BaseModel):
     subscription_started_at: Optional[int] = None
     subscription_expires_at: Optional[int] = None
 
-    # ═══ الحساب والربط ═══
     account_id: Optional[str] = None
     account_type: Optional[str] = None
     account_status: Optional[str] = None
@@ -108,7 +104,6 @@ class ActivateRequest(BaseModel):
     account_type: Optional[str] = None
     recovery_secret: Optional[str] = None
 
-    # ═══ الحقول الزمنية ═══
     elapsed_minutes: Optional[int] = None
     elapsed_seconds: Optional[int] = None
     remaining_minutes: Optional[int] = None
@@ -116,7 +111,6 @@ class ActivateRequest(BaseModel):
     subscription_started_at: Optional[int] = None
     subscription_expires_at: Optional[int] = None
 
-    # ═══ الحساب والربط ═══
     account_status: Optional[str] = None
     recovery_secret_hash: Optional[str] = None
     email: Optional[str] = None
@@ -136,7 +130,6 @@ class VerifyRequest(BaseModel):
     saved_contacts_count: int = 0
     used_quota_count: int = 0
 
-    # ═══ الحقول الزمنية ═══
     elapsed_minutes: Optional[int] = None
     elapsed_seconds: Optional[int] = None
     remaining_minutes: Optional[int] = None
@@ -144,7 +137,6 @@ class VerifyRequest(BaseModel):
     subscription_started_at: Optional[int] = None
     subscription_expires_at: Optional[int] = None
 
-    # ═══ الحساب ═══
     account_id: Optional[str] = None
     account_type: Optional[str] = None
     account_status: Optional[str] = None
@@ -164,7 +156,6 @@ class UsageRequest(BaseModel):
     total_contacts: int
     plan_type: str = "SUBSCRIBED"
 
-    # ═══ الحقول الزمنية ═══
     elapsed_minutes: Optional[int] = None
     elapsed_seconds: Optional[int] = None
     remaining_minutes: Optional[int] = None
@@ -226,7 +217,6 @@ class RecoveryCodeRequestBody(BaseModel):
 
 
 class RecoverIdentityRequest(BaseModel):
-    """طلب استعادة الهوية عبر رقم الجوال (مع دعم البريد للتوافق)."""
     email: Optional[str] = None
     phone: Optional[str] = Field(default=None, max_length=40)
     bound_phone: Optional[str] = Field(default=None, max_length=40)
@@ -241,7 +231,6 @@ class RecoverIdentityRequest(BaseModel):
 
 
 class RecoverIdentityResponse(BaseModel):
-    """استجابة البحث عن الهوية القديمة."""
     found: bool
     message: str
     old_user_id: Optional[str] = None
@@ -264,7 +253,6 @@ class RecoverIdentityResponse(BaseModel):
 
 
 class ConfirmRecoverIdentityRequest(BaseModel):
-    """تأكيد الاستعادة بعد التحقق من كود الاستعادة."""
     confirm_token: str
     current_user_id: str
     recovery_secret_hash: Optional[str] = None
@@ -279,7 +267,6 @@ class ConfirmRecoverIdentityRequest(BaseModel):
 
 
 class ConfirmRecoverIdentityResponse(BaseModel):
-    """نتيجة تأكيد الاستعادة."""
     success: bool
     message: str
     old_user_id: Optional[str] = None
@@ -307,7 +294,6 @@ def _now_ms() -> int:
 
 
 def _to_iso(v) -> Optional[str]:
-    """تحويل آمن لأي قيمة إلى ISO string — يمنع AttributeError على string."""
     if v is None:
         return None
     if isinstance(v, datetime):
@@ -332,6 +318,32 @@ def _clean_phone(raw: Optional[str]) -> Optional[str]:
     val = str(raw).strip()
     digits = "".join(ch for ch in val if ch.isdigit())
     return val if len(digits) >= 7 else None
+
+
+def _normalize_phone(raw: Optional[str]) -> Optional[str]:
+    """
+    توحيد صيغة الرقم: أرقام فقط مع + في البداية.
+    - '772920748' → '+967772920748'
+    - '+967772920748' → '+967772920748'
+    - '00967772920748' → '+967772920748'
+    - '0772920748' → '+967772920748'
+    """
+    if not raw:
+        return None
+    digits = "".join(ch for ch in str(raw) if ch.isdigit())
+    if len(digits) < 7:
+        return None
+    # إزالة 00 البادئة الدولية
+    if digits.startswith("00"):
+        digits = digits[2:]
+    # إذا بدأ بـ 967، أضف + فقط
+    if digits.startswith("967"):
+        return f"+{digits}"
+    # إذا بدأ بـ 0، احذفها وأضف +967
+    if digits.startswith("0"):
+        return f"+967{digits[1:]}"
+    # افتراضي: اليمن (+967)
+    return f"+967{digits}"
 
 
 def _phone_digits(raw: Optional[str]) -> str:
@@ -371,7 +383,7 @@ def _looks_like_phone(raw: Optional[str]) -> bool:
 
 def _find_row_by_identity(db: Session, req: ConnectRequest) -> Optional[str]:
     clean_email = _clean_email(req.bound_email) or _clean_email(req.email) or ""
-    clean_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone) or ""
+    clean_phone = _normalize_phone(req.bound_phone) or _normalize_phone(req.phone) or ""
     phone_digits = _phone_digits(clean_phone)
     clean_acct = _clean_account_id(req.account_id) or ""
 
@@ -408,7 +420,7 @@ def _find_row_by_identity(db: Session, req: ConnectRequest) -> Optional[str]:
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ الدالة الموحدة لبناء استجابة كاملة (محدّثة: _to_iso آمن)
+#  بناء الاستجابة
 # ═══════════════════════════════════════════════════════════════════
 
 def _build_subscription_response(
@@ -581,42 +593,38 @@ def _build_subscription_response(
         "enforce_ip_lock": False,
         "prevent_duplicate_per_device": True,
         "app_version": m.get("app_version"),
-        # ✅ آمن: _to_iso بدل .isoformat() المباشر
         "first_seen": _to_iso(m.get("first_seen")),
         "last_seen": _to_iso(m.get("last_seen")),
     }
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ Endpoints — الاشتراك (connect محدّث بالكامل)
+#  Endpoints — الاشتراك
 # ═══════════════════════════════════════════════════════════════════
 
 @router.post("/subscription/connect", dependencies=[Depends(verify_mobile_key)])
 def connect(req: ConnectRequest, db: Session = Depends(get_db)):
-    """
-    الاتصال بالاشتراك:
-      - يبحث عن صف قائم بالهوية (install_uuid / user_id / email / phone / account_id).
-      - إن وُجد: تحديث شامل.
-      - إن لم يوجد: إنشاء صف DEV-...
-      - يعالج IntegrityError (race condition على الفهارس الفريدة) بإعادة البحث.
-      - log_event لا يُسقط الطلب عند الفشل.
-    """
     try:
         return _connect_impl(req, db)
     except IntegrityError as e:
         db.rollback()
         logger.warning("connect IntegrityError: %s", e)
-        # race condition: صف أُنشئ للتوّ — أعد البحث
         try:
             code = _find_row_by_identity(db, req)
         except Exception:
             code = None
         if code:
-            return _build_subscription_response(
+            resp = _build_subscription_response(
                 db, code,
                 status_override="connected",
                 message_override="تم الاتصال بنجاح",
             )
+            # ⭐ تحذير للتطبيق: الربط لم يكتمل
+            resp["warning"] = "bound_phone_or_email_conflict"
+            resp["warning_message"] = (
+                "الرقم/البريد مرتبط بكود آخر. تم الاتصال بالكود الحالي دون ربط الرقم."
+            )
+            return resp
         raise HTTPException(
             status_code=409,
             detail="تعارض في البيانات: account_id أو bound_phone/email مرتبط بكود آخر",
@@ -634,15 +642,15 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
 
 
 def _connect_impl(req: ConnectRequest, db: Session) -> dict:
-    """التنفيذ الفعلي لـ connect (مفصول لسهولة try/except)."""
     code = _find_row_by_identity(db, req)
     now_ms = _now_ms()
 
     bound_email = _clean_email(req.bound_email) or _clean_email(req.email)
-    bound_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    # ⭐ توحيد صيغة الرقم قبل التخزين
+    bound_phone = _normalize_phone(req.bound_phone) or _normalize_phone(req.phone)
     req_account_id = _clean_account_id(req.account_id)
     if not bound_phone and _looks_like_phone(req_account_id):
-        bound_phone = req_account_id
+        bound_phone = _normalize_phone(req_account_id)
     req_account_type = (
         req.account_type.strip().lower()
         if req.account_type and req.account_type.strip().lower() not in ("", "pending")
@@ -650,7 +658,6 @@ def _connect_impl(req: ConnectRequest, db: Session) -> dict:
     )
     recovery_hash = _clean_recovery_hash(req.recovery_secret_hash)
 
-    # ═══ إذا وُجد الصف: تحديث شامل ═══
     if code:
         db.execute(text("""
             UPDATE subscription_codes SET
@@ -745,7 +752,6 @@ def _connect_impl(req: ConnectRequest, db: Session) -> dict:
             "now_ms": now_ms,
         })
     else:
-        # ═══ إنشاء صف جديد DEV-... ═══
         code = f"DEV-{_uuid.uuid4().hex[:12].upper()}"
         computed_duration = 43200
         if req.subscription_started_at and req.subscription_expires_at:
@@ -821,7 +827,6 @@ def _connect_impl(req: ConnectRequest, db: Session) -> dict:
 
     db.commit()
 
-    # ✅ log_event لا يُسقط الطلب عند الفشل
     try:
         crud.log_event(
             db=db, event_type="DEVICE_CONNECTED", result="success",
@@ -878,10 +883,11 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
     ) = row
 
     req_email = _clean_email(req.bound_email) or _clean_email(req.email)
-    req_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    # ⭐ توحيد صيغة الرقم
+    req_phone = _normalize_phone(req.bound_phone) or _normalize_phone(req.phone)
     req_account_id = _clean_account_id(req.account_id)
     if not req_phone and _looks_like_phone(req_account_id):
-        req_phone = req_account_id
+        req_phone = _normalize_phone(req_account_id)
 
     if bound_email_db and req_email and bound_email_db.strip().lower() != req_email:
         crud.log_event(
@@ -1085,11 +1091,11 @@ def verify(req: VerifyRequest, db: Session = Depends(get_db)):
             "code": code_clean,
         }
 
-    req_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    req_phone = _normalize_phone(req.bound_phone) or _normalize_phone(req.phone)
     req_email = _clean_email(req.bound_email) or _clean_email(req.email)
     req_account_id = _clean_account_id(req.account_id)
     if not req_phone and _looks_like_phone(req_account_id):
-        req_phone = req_account_id
+        req_phone = _normalize_phone(req_account_id)
     req_account_type = (
         req.account_type.strip().lower()
         if req.account_type and req.account_type.strip().lower() not in ("", "pending")
@@ -1202,7 +1208,7 @@ def review_request(req: ReviewRequest, db: Session = Depends(get_db)):
     code = f"REV-{_uuid.uuid4().hex[:12].upper()}"
     now_ms = _now_ms()
 
-    req_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    req_phone = _normalize_phone(req.bound_phone) or _normalize_phone(req.phone)
     req_account_id = _clean_account_id(req.account_id) or req_phone
     req_account_type = req.account_type or ("phone" if req_phone else None)
 
@@ -1255,10 +1261,6 @@ def review_request(req: ReviewRequest, db: Session = Depends(get_db)):
         "account_id": req_account_id,
     }
 
-
-# ═══════════════════════════════════════════════════════════════════
-#  الاستعادة (recovery_code / recovery_secret)
-# ═══════════════════════════════════════════════════════════════════
 
 @router.post("/subscription/restore", dependencies=[Depends(verify_mobile_key)])
 def restore(req: RestoreRequestMobile, db: Session = Depends(get_db)):
@@ -1336,10 +1338,6 @@ def request_recovery_code(req: RecoveryCodeRequestBody, db: Session = Depends(ge
     }
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  ⭐ استعادة الهوية بعد الفورمات (عبر رقم الجوال + كود الاستعادة)
-# ═══════════════════════════════════════════════════════════════════
-
 @router.post(
     "/subscription/recover-identity",
     response_model=RecoverIdentityResponse,
@@ -1348,7 +1346,7 @@ def request_recovery_code(req: RecoveryCodeRequestBody, db: Session = Depends(ge
 def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db)):
     now_ms = _now_ms()
     email = _clean_email(req.email)
-    phone = _clean_phone(req.phone) or _clean_phone(req.bound_phone)
+    phone = _normalize_phone(req.phone) or _normalize_phone(req.bound_phone)
     phone_digits = _phone_digits(phone)
 
     if not email and not phone_digits:
@@ -1633,10 +1631,6 @@ def confirm_recover_identity(
     )
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  تسجيل استخدام كود
-# ═══════════════════════════════════════════════════════════════════
-
 @router.post(
     "/mobile/subscriptions/{code}/use",
     dependencies=[Depends(verify_mobile_key)],
@@ -1672,10 +1666,6 @@ def log_usage(code: str, req: UsageLogRequest, db: Session = Depends(get_db)):
     }
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  جهات الاتصال — من التطبيق
-# ═══════════════════════════════════════════════════════════════════
-
 @router.post("/users/{device_id}/contacts", dependencies=[Depends(verify_mobile_key)])
 def add_contact_from_app(
     device_id: str,
@@ -1697,15 +1687,10 @@ def bulk_sync_contacts(
     return {"device_id": device_id, "added": added}
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  ⭐ Alias — توافق مع التطبيق القديم (كان يستدعي /api/clients/sync)
-# ═══════════════════════════════════════════════════════════════════
-
 @router.post("/clients/sync", dependencies=[Depends(verify_mobile_key)])
 def clients_sync_alias(payload: dict, db: Session = Depends(get_db)):
     """
     Alias قديم لـ /users/{device_id}/contacts/sync.
-    التطبيق المحمول القديم كان يستدعي /api/clients/sync مباشرة.
     Body: { "device_id": "...", "contacts": [ ... ] }
     """
     device_id = (payload.get("device_id") or payload.get("user_id") or "").strip()

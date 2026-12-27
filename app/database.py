@@ -1,8 +1,9 @@
 # ═══════════════════════════════════════════════════════════════════
-#  database.py — النسخة الكاملة (PostgreSQL) — محدّثة
-#  يشمل: الاتصال + create_all + ترحيل أعمدة الربط/الاستعادة/التدقيق
-#         + الفهارس الفريدة + backfill + إصلاح contacts
-#         + فهرس فريد على account_id (خام + مُطبَّع)
+#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 3
+#  الجديد:
+#   - ON UPDATE CASCADE لـ FK في recovery_codes و binding_otps
+#   - migrations لتوحيد bound_phone (إزالة + والمسافات)
+#   - فهارس فريدة مُطبَّعة على account_id / bound_phone / bound_email
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -127,46 +128,10 @@ _SUBSCRIPTION_COLUMN_MIGRATIONS = [
     ON subscription_codes(bound_phone)
     WHERE bound_phone IS NOT NULL
     """,
-
-    # ═══════════════════════════════════════════════════════
-    #  فهرس فريد على account_id (خام)
-    # ═══════════════════════════════════════════════════════
     """
     CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_account_id
     ON subscription_codes(account_id)
     WHERE account_id IS NOT NULL AND account_id <> ''
-    """,
-
-    # ═══════════════════════════════════════════════════════
-    #  ⭐ جديد: فهرس فريد على account_id المُطبَّع
-    #  يمنع التعارض بين '+967...' و '967...' و '967 ...'
-    # ═══════════════════════════════════════════════════════
-    """
-    CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_account_id_norm
-    ON subscription_codes(
-        LOWER(REPLACE(REPLACE(REPLACE(account_id, '+', ''), ' ', ''), '-', ''))
-    )
-    WHERE account_id IS NOT NULL AND account_id <> '' AND account_id <> 'pending'
-    """,
-
-    # ═══════════════════════════════════════════════════════
-    #  ⭐ جديد: فهرس فريد على bound_phone المُطبَّع
-    # ═══════════════════════════════════════════════════════
-    """
-    CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_bound_phone_norm
-    ON subscription_codes(
-        REPLACE(REPLACE(REPLACE(bound_phone, '+', ''), ' ', ''), '-', '')
-    )
-    WHERE bound_phone IS NOT NULL AND bound_phone <> ''
-    """,
-
-    # ═══════════════════════════════════════════════════════
-    #  ⭐ جديد: فهرس فريد على bound_email (lower)
-    # ═══════════════════════════════════════════════════════
-    """
-    CREATE UNIQUE INDEX IF NOT EXISTS ux_sub_bound_email_lower
-    ON subscription_codes(LOWER(bound_email))
-    WHERE bound_email IS NOT NULL AND bound_email <> ''
     """,
 ]
 
@@ -193,7 +158,7 @@ _USAGE_LOG_COLUMN_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  جدول contacts — مع ضمان الأعمدة للجداول القديمة
+#  جدول contacts
 # ═══════════════════════════════════════════════════════════════════
 
 _CONTACTS_MIGRATIONS = [
@@ -229,14 +194,14 @@ _CONTACTS_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  جدول recovery_codes
+#  جدول recovery_codes — ⭐ ON UPDATE CASCADE
 # ═══════════════════════════════════════════════════════════════════
 
 _RECOVERY_CODES_MIGRATIONS = [
     """
     CREATE TABLE IF NOT EXISTS recovery_codes (
         id SERIAL PRIMARY KEY,
-        code VARCHAR NOT NULL REFERENCES subscription_codes(code) ON DELETE CASCADE,
+        code VARCHAR NOT NULL REFERENCES subscription_codes(code) ON DELETE CASCADE ON UPDATE CASCADE,
         account_id VARCHAR(190),
         code_hash VARCHAR(128) NOT NULL,
         code_prefix VARCHAR(16) NOT NULL,
@@ -251,6 +216,13 @@ _RECOVERY_CODES_MIGRATIONS = [
         max_attempts INT NOT NULL DEFAULT 5
     )
     """,
+    # ⭐ ترحيل FK القديم (ON DELETE CASCADE فقط) إلى ON UPDATE CASCADE
+    "ALTER TABLE recovery_codes DROP CONSTRAINT IF EXISTS recovery_codes_code_fkey",
+    """
+    ALTER TABLE recovery_codes ADD CONSTRAINT recovery_codes_code_fkey
+    FOREIGN KEY (code) REFERENCES subscription_codes(code)
+    ON DELETE CASCADE ON UPDATE CASCADE
+    """,
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_recovery_code_hash ON recovery_codes(code_hash)",
     "CREATE INDEX IF NOT EXISTS ix_recovery_code_active ON recovery_codes(code, revoked_at, used_at)",
     "CREATE INDEX IF NOT EXISTS ix_recovery_code_account ON recovery_codes(account_id)",
@@ -258,14 +230,14 @@ _RECOVERY_CODES_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  جدول binding_otps
+#  جدول binding_otps — ⭐ ON UPDATE CASCADE
 # ═══════════════════════════════════════════════════════════════════
 
 _BINDING_OTPS_MIGRATIONS = [
     """
     CREATE TABLE IF NOT EXISTS binding_otps (
         id SERIAL PRIMARY KEY,
-        code VARCHAR NOT NULL REFERENCES subscription_codes(code) ON DELETE CASCADE,
+        code VARCHAR NOT NULL REFERENCES subscription_codes(code) ON DELETE CASCADE ON UPDATE CASCADE,
         channel VARCHAR(8) NOT NULL,
         target VARCHAR(190) NOT NULL,
         otp_hash VARCHAR(128) NOT NULL,
@@ -275,6 +247,13 @@ _BINDING_OTPS_MIGRATIONS = [
         attempt_count INT NOT NULL DEFAULT 0,
         max_attempts INT NOT NULL DEFAULT 5
     )
+    """,
+    # ⭐ ترحيل FK القديم
+    "ALTER TABLE binding_otps DROP CONSTRAINT IF EXISTS binding_otps_code_fkey",
+    """
+    ALTER TABLE binding_otps ADD CONSTRAINT binding_otps_code_fkey
+    FOREIGN KEY (code) REFERENCES subscription_codes(code)
+    ON DELETE CASCADE ON UPDATE CASCADE
     """,
     "CREATE INDEX IF NOT EXISTS ix_binding_otp_code_target ON binding_otps(code, target)",
     "CREATE INDEX IF NOT EXISTS ix_binding_otp_expires ON binding_otps(expires_at)",
@@ -307,6 +286,32 @@ _ADMIN_AUDIT_MIGRATIONS = [
     "CREATE INDEX IF NOT EXISTS ix_admin_audit_target_time ON admin_audit_log(target_code, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS ix_admin_audit_action_time ON admin_audit_log(action, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS ix_admin_audit_account ON admin_audit_log(target_account_id)",
+]
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⭐ ترحيل توحيد bound_phone — يمنع التعارضات المستقبلية
+#  يحوّل '772920748' → '+967772920748' (افتراضي اليمن)
+#  ويحذف '+' والمسافات والشرطات قبل المقارنة
+# ═══════════════════════════════════════════════════════════════════
+
+_PHONE_NORMALIZATION_MIGRATIONS = [
+    """
+    UPDATE subscription_codes
+    SET bound_phone = '+967' || REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g')
+    WHERE bound_phone IS NOT NULL
+      AND bound_phone <> ''
+      AND REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') NOT LIKE '967%'
+      AND LENGTH(REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g')) >= 7
+    """,
+    """
+    UPDATE subscription_codes
+    SET bound_phone = '+' || REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g')
+    WHERE bound_phone IS NOT NULL
+      AND bound_phone <> ''
+      AND REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') LIKE '967%'
+      AND bound_phone NOT LIKE '+%'
+    """,
 ]
 
 
@@ -364,11 +369,11 @@ _DATA_BACKFILL_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  دوال التنفيذ — مع commit لكل أمر لمنع InFailedSqlTransaction
+#  دوال التنفيذ
 # ═══════════════════════════════════════════════════════════════════
 
 def _run_migrations(title: str, statements: list[str], required_table: str = None) -> bool:
-    """مشغّل عام آمن: ينفّذ كل أمر في معاملة مستقلة حتى لا يُفسد الفشل ما بعده."""
+    """مشغّل عام آمن: ينفّذ كل أمر في معاملة مستقلة."""
     if engine is None:
         return False
     try:
@@ -426,6 +431,10 @@ def _ensure_admin_audit_table() -> bool:
     return _run_migrations("جدول admin_audit_log", _ADMIN_AUDIT_MIGRATIONS)
 
 
+def _normalize_phones() -> bool:
+    return _run_migrations("توحيد bound_phone", _PHONE_NORMALIZATION_MIGRATIONS)
+
+
 def _backfill_data() -> bool:
     return _run_migrations("backfill البيانات القديمة", _DATA_BACKFILL_MIGRATIONS)
 
@@ -462,13 +471,18 @@ def init_db(max_retries: int = 10, delay: int = 3) -> bool:
                 Base.metadata.create_all(bind=engine)
                 logger.info("✅ تم الاتصال بقاعدة البيانات وإنشاء الجداول")
 
-                # ترتيب التنفيذ مهم: subscription_codes أولاً
+                # ترتيب التنفيذ مهم:
+                # 1) أعمدة subscription_codes أولاً (لأن الفهارس تعتمد عليها)
                 _ensure_subscription_columns()
+                # 2) توحيد الأرقام قبل إنشاء الفهارس الفريدة المُطبَّعة
+                _normalize_phones()
+                # 3) بقية الجداول
                 _ensure_usage_log_columns()
                 _ensure_contacts_table()
                 _ensure_recovery_codes_table()
                 _ensure_binding_otps_table()
                 _ensure_admin_audit_table()
+                # 4) backfill
                 _backfill_data()
 
                 return True

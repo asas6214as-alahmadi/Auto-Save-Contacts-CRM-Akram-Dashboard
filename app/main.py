@@ -1,11 +1,10 @@
 # ═══════════════════════════════════════════════════════════════════
-#  main.py — النسخة النهائية المنظّفة (محدّثة)
-#  يشمل: المسارات العامة فقط (الاشتراكات، الأجهزة، التصدير، الإحصاءات)
-#  مسارات الإدارة في routers/admin.py
-#  التحديثات:
-#   - معالج Exception عام مع traceback (لكشف أخطاء 500 غير المعالجة)
-#   - معالج IntegrityError → 409 مع رسالة واضحة
-#   - تسجيل الأخطاء عبر logger
+#  main.py — النسخة النهائية (الإصدار 3)
+#  الجديد:
+#   - rename_subscription_full: UPDATE مباشر بدل INSERT/DELETE
+#     (بفضل ON UPDATE CASCADE على FKs)
+#   - فحص مسبق للتعارض قبل rename
+#   - معالجات IntegrityError / Exception عامة
 # ═══════════════════════════════════════════════════════════════════
 
 from contextlib import asynccontextmanager
@@ -147,10 +146,6 @@ async def value_error_handler(request: Request, exc: ValueError):
     )
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  ⭐ معالج عام لكل الاستثناءات غير المعالجة (يكشف سبب 500 الحقيقي)
-# ═══════════════════════════════════════════════════════════════════
-
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.error(
@@ -206,20 +201,12 @@ def check_code_exists(code: str, db: Session = Depends(get_db)):
     return {"code": norm, "exists": exists}
 
 
-# ═══════════════════════════════════════════════════════════════════
-#  فحص تكرار المعرّف (account_id)
-# ═══════════════════════════════════════════════════════════════════
-
 @app.get("/api/subscriptions/check-account-id/{account_id}")
 def check_account_id_exists(
     account_id: str,
     exclude_code: str = Query(None, description="كود لاستثنائه من الفحص (عند التعديل)"),
     db: Session = Depends(get_db),
 ):
-    """
-    يفحص إن كان المعرّف مرتبطاً بأي كود اشتراك.
-    exclude_code: لاستثناء الكود نفسه عند التعديل.
-    """
     norm = (account_id or "").strip()
     if not norm:
         return {"account_id": "", "exists": False, "code": None}
@@ -262,7 +249,6 @@ def get_subscription(code: str, db: Session = Depends(get_db)):
 
 @app.post("/api/subscriptions", response_model=schemas.SubscriptionResponse, status_code=201)
 def create_subscription(sub: schemas.SubscriptionCreate, db: Session = Depends(get_db)):
-    # ✅ التحقق من تفرد الكود
     existing = crud.get_subscription(db, sub.code)
     if existing:
         raise HTTPException(
@@ -270,7 +256,6 @@ def create_subscription(sub: schemas.SubscriptionCreate, db: Session = Depends(g
             detail=f"الكود '{sub.code.strip().upper()}' موجود مسبقاً",
         )
 
-    # ✅ التحقق من تفرد المعرّف (account_id)
     if sub.account_id:
         account_id_norm = sub.account_id.strip()
         conflict = (
@@ -289,7 +274,6 @@ def create_subscription(sub: schemas.SubscriptionCreate, db: Session = Depends(g
 
 @app.put("/api/subscriptions/{code}", response_model=schemas.SubscriptionResponse)
 def update_subscription(code: str, sub: schemas.SubscriptionUpdate, db: Session = Depends(get_db)):
-    # ✅ التحقق من تفرد المعرّف عند التعديل (باستثناء الكود نفسه)
     if sub.account_id:
         account_id_norm = sub.account_id.strip()
         code_norm = code.strip().upper()
@@ -350,7 +334,7 @@ def regenerate_subscription_code(code: str, db: Session = Depends(get_db)):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  تبديل كود الاشتراك (نقل كل البيانات + حذف القديم نهائياً)
+#  ⭐ تبديل كود الاشتراك — UPDATE مباشر (بفضل ON UPDATE CASCADE)
 # ═══════════════════════════════════════════════════════════════════
 
 @app.post("/api/subscriptions/{old_code}/rename", response_model=schemas.SubscriptionResponse)
@@ -361,10 +345,11 @@ def rename_subscription_full(
 ):
     """
     تبديل كود الاشتراك:
-      - التحقق من أن الكود الجديد غير مستخدم.
-      - نقل كل الحقول (بما فيها الربط: bound_phone, account_id, ...) إلى الكود الجديد.
-      - نقل recovery_codes / binding_otps / code_usage_logs إلى الكود الجديد.
-      - حذف الكود القديم نهائياً.
+      - UPDATE مباشر على subscription_codes.code
+      - الجداول المرتبطة (recovery_codes / binding_otps) تتبع تلقائياً
+        بفضل ON UPDATE CASCADE
+      - code_usage_logs: لا يوجد FK عليها، لذا تُنقل يدوياً
+      - فحص مسبق للتعارض في bound_phone / bound_email / account_id
     Body: { "new_code": "ABC-1234-XYZ9" }
     """
     old_norm = (old_code or "").strip().upper()
@@ -384,98 +369,83 @@ def rename_subscription_full(
     if crud.get_subscription(db, new_norm) is not None:
         raise HTTPException(status_code=409, detail=f"الكود الجديد '{new_norm}' مستخدم بالفعل")
 
+    # ⭐ فحص مسبق للتعارض في bound_phone / bound_email / account_id
+    # (لأن UPDATE لا يمس هذه الحقول، لكن قد يوجد صف آخر بنفس القيمة)
+    if old_sub.bound_phone:
+        conflict = db.execute(text("""
+            SELECT code FROM subscription_codes
+            WHERE code <> :old
+              AND bound_phone IS NOT NULL
+              AND REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') =
+                  REGEXP_REPLACE(:phone, '[^0-9]', '', 'g')
+            LIMIT 1
+        """), {"old": old_norm, "phone": old_sub.bound_phone}).fetchone()
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail=f"الرقم '{old_sub.bound_phone}' مرتبط بالفعل بالكود '{conflict[0]}' — احذف/عدّل الكود الآخر أولاً",
+            )
+
+    if old_sub.bound_email:
+        conflict = db.execute(text("""
+            SELECT code FROM subscription_codes
+            WHERE code <> :old
+              AND LOWER(bound_email) = LOWER(:email)
+            LIMIT 1
+        """), {"old": old_norm, "email": old_sub.bound_email}).fetchone()
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail=f"البريد '{old_sub.bound_email}' مرتبط بالفعل بالكود '{conflict[0]}'",
+            )
+
+    if old_sub.account_id and old_sub.account_id not in ("", "pending"):
+        conflict = db.execute(text("""
+            SELECT code FROM subscription_codes
+            WHERE code <> :old
+              AND account_id IS NOT NULL
+              AND account_id <> ''
+              AND account_id <> 'pending'
+              AND LOWER(account_id) = LOWER(:acct)
+            LIMIT 1
+        """), {"old": old_norm, "acct": old_sub.account_id}).fetchone()
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail=f"المعرّف '{old_sub.account_id}' مرتبط بالفعل بالكود '{conflict[0]}'",
+            )
+
     try:
-        # 1) أنشئ صفاً جديداً بنسخ كل الحقول ما عدا code
-        new_row = SubscriptionModel(
-            code=new_norm,
-            plan_label=old_sub.plan_label,
-            is_subscribed=old_sub.is_subscribed,
-            is_active=old_sub.is_active,
-            is_trial=old_sub.is_trial,
-            is_lifetime=old_sub.is_lifetime,
-            duration_minutes=old_sub.duration_minutes,
-            max_contacts=old_sub.max_contacts,
-            used_contacts=old_sub.used_contacts,
-            account_id=old_sub.account_id,
-            account_type=old_sub.account_type,
-            recovery_secret_hash=old_sub.recovery_secret_hash,
-            user_fullname=old_sub.user_fullname,
-            bound_user_id=old_sub.bound_user_id,
-            current_user_id=old_sub.current_user_id,
-            bound_ip=old_sub.bound_ip,
-            account_status=old_sub.account_status,
-            suspended_at=old_sub.suspended_at,
-            restore_requested_at=old_sub.restore_requested_at,
-            last_restored_at=old_sub.last_restored_at,
-            restore_count=old_sub.restore_count,
-            subscription_started_at=old_sub.subscription_started_at,
-            subscription_expires_at=old_sub.subscription_expires_at,
-            remaining_minutes=old_sub.remaining_minutes,
-            activated_at=old_sub.activated_at,
-            expires_at=old_sub.expires_at,
-            notes=old_sub.notes,
-            device_id=old_sub.device_id,
-            android_id=old_sub.android_id,
-            install_uuid=old_sub.install_uuid,
-            public_ip=old_sub.public_ip,
-            local_ip=old_sub.local_ip,
-            location_info=old_sub.location_info,
-            device_model=old_sub.device_model,
-            os_version=old_sub.os_version,
-            network_type=old_sub.network_type,
-            saved_contacts_count=old_sub.saved_contacts_count,
-            free_contacts_used=old_sub.free_contacts_used,
-            free_contacts_limit=old_sub.free_contacts_limit,
-            free_tier_exhausted=old_sub.free_tier_exhausted,
-            app_version=old_sub.app_version,
-            bound_email=old_sub.bound_email,
-            bound_email_verified_at=old_sub.bound_email_verified_at,
-            bound_phone=old_sub.bound_phone,
-            bound_phone_verified_at=old_sub.bound_phone_verified_at,
-            binding_method=old_sub.binding_method,
-            binding_updated_at=old_sub.binding_updated_at,
-            binding_updated_by=old_sub.binding_updated_by,
-            identity_version=old_sub.identity_version,
-            last_seen_epoch_ms=old_sub.last_seen_epoch_ms,
-            first_seen=old_sub.first_seen,
-            last_seen=old_sub.last_seen,
-            created_at=old_sub.created_at,
-            updated_at=old_sub.updated_at,
-        )
-        db.add(new_row)
-        db.flush()
-
-        # 2) انقل recovery_codes إلى الكود الجديد
+        # 1) UPDATE الكود مباشرة (لا يمس bound_phone/account_id/bound_email)
         db.execute(
-            text("UPDATE recovery_codes SET code = :new WHERE code = :old"),
+            text("UPDATE subscription_codes SET code = :new, updated_at = NOW() WHERE code = :old"),
             {"new": new_norm, "old": old_norm},
         )
 
-        # 3) انقل binding_otps إلى الكود الجديد
-        db.execute(
-            text("UPDATE binding_otps SET code = :new WHERE code = :old"),
-            {"new": new_norm, "old": old_norm},
-        )
+        # 2) الجداول المرتبطة بـ FK (recovery_codes, binding_otps) تتبع تلقائياً
+        #    بفضل ON UPDATE CASCADE. لا حاجة لـ UPDATE يدوي.
 
-        # 4) انقل code_usage_logs إلى الكود الجديد
+        # 3) code_usage_logs: لا يوجد FK عليها — انقل يدوياً
         db.execute(
             text("UPDATE code_usage_logs SET code = :new WHERE code = :old"),
             {"new": new_norm, "old": old_norm},
         )
 
-        # 5) احذف الكود القديم
-        db.delete(old_sub)
         db.commit()
-        db.refresh(new_row)
+        db.expire_all()
 
-        # 6) سجل تدقيق
+        new_sub = crud.get_subscription(db, new_norm)
+        if not new_sub:
+            raise HTTPException(status_code=500, detail="فشل تحديث الكود")
+
+        # 4) سجل تدقيق
         try:
             crud.log_admin_audit(
                 db=db,
                 admin_id="admin_dashboard",
                 action="RENAME_CODE",
                 target_code=new_norm,
-                target_account_id=new_row.account_id,
+                target_account_id=new_sub.account_id,
                 field_name="code",
                 old_value=old_norm,
                 new_value=new_norm,
@@ -486,7 +456,7 @@ def rename_subscription_full(
         except Exception as audit_err:
             logger.warning("rename audit failed: %s", audit_err)
 
-        return new_row
+        return new_sub
 
     except IntegrityError as e:
         db.rollback()
@@ -495,6 +465,9 @@ def rename_subscription_full(
             status_code=409,
             detail="تعارض في البيانات أثناء التبديل (account_id/phone/email مرتبط بكود آخر)",
         )
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         logger.error("rename failed: %s\n%s", e, traceback.format_exc())
