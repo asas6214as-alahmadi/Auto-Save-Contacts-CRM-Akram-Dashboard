@@ -1,20 +1,24 @@
 # ═══════════════════════════════════════════════════════════════════
-#  routers/mobile_api.py — النسخة الكاملة النهائية
+#  routers/mobile_api.py — النسخة الكاملة المحدّثة
 #  متوافقة مع: models.py + crud.py + schemas.py + database.py
-#  تشمل: connect/activate/verify/usage/review/restore
-#         + recover-identity (استعادة الهوية عبر الإيميل/الجوال)
-#         + إصلاح connect: تحديث bound_email/bound_phone إجبارياً
+#  الإصلاحات:
+#   1) قبول phone و bound_phone معاً في جميع الطلبات
+#   2) تحديث account_id / account_type / bound_phone / recovery_secret_hash
+#   3) تطبيع مقارنة رقم الجوال (+967 مقابل 967)
+#   4) إرجاع recovery_secret_hash و has_recovery_code و recovery_verified
+#      والتحقق الآمن (hmac.compare_digest) في confirm_recover_identity
 # ═══════════════════════════════════════════════════════════════════
 
 import os
+import hmac
 import uuid as _uuid
 import hashlib
 import json
 import secrets
-from typing import Optional, Any
+from typing import Optional
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
@@ -76,7 +80,9 @@ class ConnectRequest(BaseModel):
     account_status: Optional[str] = None
     recovery_secret_hash: Optional[str] = None
     restore_count: Optional[int] = None
-    bound_email: Optional[EmailStr] = None
+    email: Optional[str] = None
+    bound_email: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=40)
     bound_phone: Optional[str] = Field(default=None, max_length=40)
 
 
@@ -109,7 +115,9 @@ class ActivateRequest(BaseModel):
     # ═══ الحساب والربط ═══
     account_status: Optional[str] = None
     recovery_secret_hash: Optional[str] = None
-    bound_email: Optional[EmailStr] = None
+    email: Optional[str] = None
+    bound_email: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=40)
     bound_phone: Optional[str] = Field(default=None, max_length=40)
 
 
@@ -136,6 +144,11 @@ class VerifyRequest(BaseModel):
     account_id: Optional[str] = None
     account_type: Optional[str] = None
     account_status: Optional[str] = None
+    recovery_secret_hash: Optional[str] = None
+    email: Optional[str] = None
+    bound_email: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=40)
+    bound_phone: Optional[str] = Field(default=None, max_length=40)
 
 
 class UsageRequest(BaseModel):
@@ -157,6 +170,11 @@ class UsageRequest(BaseModel):
 
     account_id: Optional[str] = None
     account_type: Optional[str] = None
+    recovery_secret_hash: Optional[str] = None
+    email: Optional[str] = None
+    bound_email: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=40)
+    bound_phone: Optional[str] = Field(default=None, max_length=40)
 
 
 class ReviewRequest(BaseModel):
@@ -171,6 +189,11 @@ class ReviewRequest(BaseModel):
     notes: str = ""
     account_id: Optional[str] = None
     account_type: Optional[str] = None
+    recovery_secret_hash: Optional[str] = None
+    email: Optional[str] = None
+    bound_email: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=40)
+    bound_phone: Optional[str] = Field(default=None, max_length=40)
 
 
 class UsageLogRequest(BaseModel):
@@ -203,9 +226,10 @@ class RecoveryCodeRequestBody(BaseModel):
 # ═══════════════════════════════════════════════════════════════════
 
 class RecoverIdentityRequest(BaseModel):
-    """طلب استعادة الهوية عبر الإيميل أو الجوال."""
-    email: Optional[EmailStr] = None
+    """طلب استعادة الهوية عبر رقم الجوال (مع دعم البريد للتوافق)."""
+    email: Optional[str] = None
     phone: Optional[str] = Field(default=None, max_length=40)
+    bound_phone: Optional[str] = Field(default=None, max_length=40)
     current_user_id: str
     android_id: Optional[str] = None
     install_uuid: Optional[str] = None
@@ -215,14 +239,6 @@ class RecoverIdentityRequest(BaseModel):
     local_ip: Optional[str] = None
     network_type: Optional[str] = None
 
-    @field_validator("phone")
-    @classmethod
-    def _at_least_one(cls, v, info):
-        email = info.data.get("email")
-        if not v and not email:
-            raise ValueError("يجب إرسال email أو phone")
-        return v
-
 
 class RecoverIdentityResponse(BaseModel):
     """استجابة البحث عن الهوية القديمة."""
@@ -231,6 +247,7 @@ class RecoverIdentityResponse(BaseModel):
     old_user_id: Optional[str] = None
     account_id: Optional[str] = None
     account_type: Optional[str] = None
+    account_status: Optional[str] = None
     plan_label: Optional[str] = None
     subscription_expires_at: Optional[int] = None
     remaining_minutes: Optional[int] = None
@@ -241,12 +258,17 @@ class RecoverIdentityResponse(BaseModel):
     restore_count: Optional[int] = None
     confirm_token: Optional[str] = None
     confirm_expires_at: Optional[int] = None
+    recovery_secret_hash: Optional[str] = None
+    has_recovery_code: Optional[bool] = None
+    recovery_configured: Optional[bool] = None
 
 
 class ConfirmRecoverIdentityRequest(BaseModel):
-    """تأكيد الاستعادة بعد موافقة المستخدم."""
+    """تأكيد الاستعادة بعد التحقق من كود الاستعادة."""
     confirm_token: str
     current_user_id: str
+    recovery_secret_hash: Optional[str] = None
+    recovery_secret: Optional[str] = None
     android_id: Optional[str] = None
     install_uuid: Optional[str] = None
     device_model: Optional[str] = None
@@ -268,6 +290,8 @@ class ConfirmRecoverIdentityResponse(BaseModel):
     remaining_minutes: Optional[int] = None
     plan_label: Optional[str] = None
     synced: bool = False
+    recovery_verified: Optional[bool] = None
+    recovery_secret_hash: Optional[str] = None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -286,30 +310,89 @@ def _hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.strip().encode("utf-8")).hexdigest()
 
 
+def _clean_email(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    val = str(raw).strip().lower()
+    return val if ("@" in val and "." in val) else None
+
+
+def _clean_phone(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    val = str(raw).strip()
+    digits = "".join(ch for ch in val if ch.isdigit())
+    return val if len(digits) >= 7 else None
+
+
+def _phone_digits(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    return "".join(ch for ch in str(raw) if ch.isdigit())
+
+
+def _clean_account_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    val = str(raw).strip()
+    if not val or val.lower() == "pending" or val.upper().startswith("USR-"):
+        return None
+    return val
+
+
+def _clean_recovery_hash(
+    req_hash: Optional[str],
+    raw_secret: Optional[str] = None,
+) -> Optional[str]:
+    if req_hash and str(req_hash).strip():
+        return str(req_hash).strip().lower()
+    if raw_secret and str(raw_secret).strip():
+        return _hash_secret(str(raw_secret))
+    return None
+
+
+def _looks_like_phone(raw: Optional[str]) -> bool:
+    if not raw:
+        return False
+    val = str(raw).strip()
+    if "@" in val or val.lower() == "pending" or val.upper().startswith("USR-"):
+        return False
+    return len(_phone_digits(val)) >= 7
+
+
 def _find_row_by_identity(db: Session, req: ConnectRequest) -> Optional[str]:
+    clean_email = _clean_email(req.bound_email) or _clean_email(req.email) or ""
+    clean_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone) or ""
+    phone_digits = _phone_digits(clean_phone)
+    clean_acct = _clean_account_id(req.account_id) or ""
+
     row = db.execute(text("""
         SELECT code FROM subscription_codes
         WHERE install_uuid = :uuid
            OR (current_user_id = :uid AND current_user_id IS NOT NULL AND current_user_id != '')
            OR (bound_user_id = :uid AND bound_user_id IS NOT NULL AND bound_user_id != '')
-           OR (bound_email = :email AND :email IS NOT NULL AND :email != '')
-           OR (bound_phone = :phone AND :phone IS NOT NULL AND :phone != '')
+           OR (:email != '' AND LOWER(COALESCE(bound_email, '')) = :email)
+           OR (:phone_digits != '' AND REPLACE(REPLACE(REPLACE(COALESCE(bound_phone, ''), '+', ''), ' ', ''), '-', '') = :phone_digits)
+           OR (:phone_digits != '' AND REPLACE(REPLACE(REPLACE(COALESCE(account_id, ''), '+', ''), ' ', ''), '-', '') = :phone_digits)
+           OR (:acct != '' AND LOWER(COALESCE(account_id, '')) = LOWER(:acct))
            OR (account_id = :uid AND account_id IS NOT NULL AND account_id != '')
-           OR (code = :active_code AND :active_code IS NOT NULL AND :active_code != '')
+           OR (code = :active_code AND :active_code != '')
         ORDER BY
             CASE WHEN install_uuid = :uuid THEN 0
                  WHEN current_user_id = :uid THEN 1
                  WHEN bound_user_id = :uid THEN 2
-                 WHEN bound_email = :email THEN 3
-                 WHEN bound_phone = :phone THEN 4
-                 WHEN account_id = :uid THEN 5
-                 ELSE 6 END
+                 WHEN :email != '' AND LOWER(COALESCE(bound_email, '')) = :email THEN 3
+                 WHEN :phone_digits != '' AND REPLACE(REPLACE(REPLACE(COALESCE(bound_phone, ''), '+', ''), ' ', ''), '-', '') = :phone_digits THEN 4
+                 WHEN :acct != '' AND LOWER(COALESCE(account_id, '')) = LOWER(:acct) THEN 5
+                 WHEN account_id = :uid THEN 6
+                 ELSE 7 END
         LIMIT 1
     """), {
         "uuid": req.install_uuid,
         "uid": req.user_id,
-        "email": (str(req.bound_email).strip().lower() if req.bound_email else ""),
-        "phone": (req.bound_phone.strip() if req.bound_phone else ""),
+        "email": clean_email,
+        "phone_digits": phone_digits,
+        "acct": clean_acct,
         "active_code": (req.active_code or "").strip().upper(),
     }).fetchone()
     return row[0] if row else None
@@ -425,6 +508,11 @@ def _build_subscription_response(
     else:
         message_value = "الاشتراك غير فعّال"
 
+    effective_phone = m.get("bound_phone") or (
+        m.get("account_id") if _looks_like_phone(m.get("account_id")) else None
+    )
+    recovery_hash = m.get("recovery_secret_hash")
+
     return {
         "valid": final_active,
         "is_subscribed": bool(m.get("is_subscribed")),
@@ -455,15 +543,16 @@ def _build_subscription_response(
         "account_type": m.get("account_type"),
         "account_status": account_status,
         "email": m.get("bound_email"),
-        "phone": m.get("bound_phone"),
+        "phone": effective_phone,
         "bound_email": m.get("bound_email"),
-        "bound_phone": m.get("bound_phone"),
+        "bound_phone": effective_phone,
         "bound_email_verified_at": m.get("bound_email_verified_at"),
         "bound_phone_verified_at": m.get("bound_phone_verified_at"),
         "binding_method": m.get("binding_method"),
         "binding_updated_at": m.get("binding_updated_at"),
         "binding_updated_by": m.get("binding_updated_by"),
-        "recovery_secret_hash": m.get("recovery_secret_hash"),
+        "recovery_secret_hash": recovery_hash,
+        "has_recovery_code": bool(recovery_hash),
         "bound_user_id": m.get("bound_user_id"),
         "current_user_id": m.get("current_user_id"),
         "bound_ip": m.get("bound_ip"),
@@ -497,8 +586,17 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
     code = _find_row_by_identity(db, req)
     now_ms = _now_ms()
 
-    bound_email = (str(req.bound_email).strip().lower() if req.bound_email else None)
-    bound_phone = (req.bound_phone.strip() if req.bound_phone else None)
+    bound_email = _clean_email(req.bound_email) or _clean_email(req.email)
+    bound_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    req_account_id = _clean_account_id(req.account_id)
+    if not bound_phone and _looks_like_phone(req_account_id):
+        bound_phone = req_account_id
+    req_account_type = (
+        req.account_type.strip().lower()
+        if req.account_type and req.account_type.strip().lower() not in ("", "pending")
+        else None
+    )
+    recovery_hash = _clean_recovery_hash(req.recovery_secret_hash)
 
     # ═══ إذا وُجد الصف: تحديث شامل ═══
     if code:
@@ -520,7 +618,7 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                 free_contacts_limit = :free_contacts_limit,
                 free_tier_exhausted = :free_tier_exhausted,
                 app_version = :app_version,
-                -- ═══ تحديث الإيميل/الهاتف بشكل إجباري (ليس COALESCE) ═══
+                -- ═══ تحديث الإيميل/الهاتف بشكل إجباري ═══
                 bound_email = CASE
                     WHEN :bound_email IS NOT NULL THEN :bound_email
                     ELSE bound_email
@@ -529,7 +627,6 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                     WHEN :bound_phone IS NOT NULL THEN :bound_phone
                     ELSE bound_phone
                 END,
-                -- ═══ تحديث verified_at إذا كان الإيميل جديداً ═══
                 bound_email_verified_at = CASE
                     WHEN :bound_email IS NOT NULL AND (bound_email IS NULL OR bound_email = '' OR bound_email <> :bound_email)
                     THEN :now_ms
@@ -555,22 +652,27 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                     THEN :user_id
                     ELSE binding_updated_by
                 END,
-                -- ═══ تحديث account_type إذا كان pending ═══
+                -- ═══ تحديث account_type إذا كان فارغاً أو pending ═══
                 account_type = CASE
-                    WHEN :bound_email IS NOT NULL AND (account_type IS NULL OR account_type IN ('', 'pending'))
-                    THEN 'email'
                     WHEN :bound_phone IS NOT NULL AND (account_type IS NULL OR account_type IN ('', 'pending'))
                     THEN 'phone'
+                    WHEN :bound_email IS NOT NULL AND (account_type IS NULL OR account_type IN ('', 'pending'))
+                    THEN 'email'
+                    WHEN :req_account_type IS NOT NULL AND (account_type IS NULL OR account_type IN ('', 'pending'))
+                    THEN :req_account_type
                     ELSE account_type
                 END,
-                -- ═══ تحديث account_id إذا كان فارغاً ═══
+                -- ═══ تحديث account_id إذا كان فارغاً أو pending ═══
                 account_id = CASE
-                    WHEN (account_id IS NULL OR account_id = '') AND :bound_email IS NOT NULL
-                    THEN :bound_email
-                    WHEN (account_id IS NULL OR account_id = '') AND :bound_phone IS NOT NULL
+                    WHEN (account_id IS NULL OR account_id IN ('', 'pending')) AND :bound_phone IS NOT NULL
                     THEN :bound_phone
+                    WHEN (account_id IS NULL OR account_id IN ('', 'pending')) AND :bound_email IS NOT NULL
+                    THEN :bound_email
+                    WHEN (account_id IS NULL OR account_id IN ('', 'pending')) AND :req_account_id IS NOT NULL
+                    THEN :req_account_id
                     ELSE account_id
                 END,
+                recovery_secret_hash = COALESCE(NULLIF(recovery_secret_hash, ''), :recovery_hash),
                 activated_at = COALESCE(activated_at, :req_started, :now_ms),
                 subscription_started_at = COALESCE(subscription_started_at, :req_started, :now_ms),
                 subscription_expires_at = COALESCE(subscription_expires_at, :req_expires),
@@ -581,10 +683,13 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                 updated_at = NOW()
             WHERE code = :code
         """), {
-            **req.model_dump(exclude={"bound_email", "bound_phone"}),
+            **req.model_dump(exclude={"bound_email", "bound_phone", "email", "phone", "account_id", "account_type", "recovery_secret_hash"}),
             "code": code,
             "bound_email": bound_email,
             "bound_phone": bound_phone,
+            "req_account_id": req_account_id,
+            "req_account_type": req_account_type,
+            "recovery_hash": recovery_hash,
             "req_started": req.subscription_started_at,
             "req_expires": req.subscription_expires_at,
             "req_remaining": req.remaining_minutes,
@@ -599,11 +704,10 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
             if diff_ms > 0:
                 computed_duration = max(1, diff_ms // 60000)
 
-        # ═══ إذا كان الإيميل/الهاتف موجوداً، اجعل account_type و account_id صحيحين ═══
-        initial_account_type = req.account_type or (
-            "email" if bound_email else ("phone" if bound_phone else "pending")
+        initial_account_type = req_account_type or (
+            "phone" if bound_phone else ("email" if bound_email else "pending")
         )
-        initial_account_id = req.account_id or bound_email or bound_phone or None
+        initial_account_id = req_account_id or bound_phone or bound_email or None
 
         db.execute(text("""
             INSERT INTO subscription_codes (
@@ -622,6 +726,7 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                 bound_email, bound_phone,
                 bound_email_verified_at, bound_phone_verified_at,
                 binding_method, binding_updated_at, binding_updated_by,
+                recovery_secret_hash,
                 identity_version, last_seen_epoch_ms,
                 subscription_started_at, subscription_expires_at, remaining_minutes
             ) VALUES (
@@ -646,17 +751,19 @@ def connect(req: ConnectRequest, db: Session = Depends(get_db)):
                      THEN :now_ms ELSE NULL END,
                 CASE WHEN (:bound_email IS NOT NULL OR :bound_phone IS NOT NULL)
                      THEN :user_id ELSE NULL END,
+                :recovery_hash,
                 1, :now_ms,
                 :req_started, :req_expires, :req_remaining
             )
         """), {
-            **req.model_dump(exclude={"bound_email", "bound_phone", "account_id", "account_type"}),
+            **req.model_dump(exclude={"bound_email", "bound_phone", "email", "phone", "account_id", "account_type", "recovery_secret_hash"}),
             "code": code,
             "computed_duration": computed_duration,
             "initial_account_id": initial_account_id,
             "initial_account_type": initial_account_type,
             "bound_email": bound_email,
             "bound_phone": bound_phone,
+            "recovery_hash": recovery_hash,
             "req_started": req.subscription_started_at or now_ms,
             "req_expires": req.subscription_expires_at,
             "req_remaining": req.remaining_minutes,
@@ -713,10 +820,13 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
         bound_email_db, bound_phone_db, current_status,
     ) = row
 
-    req_email = (str(req.bound_email).strip().lower() if req.bound_email else None)
-    req_phone = (req.bound_phone.strip() if req.bound_phone else None)
+    req_email = _clean_email(req.bound_email) or _clean_email(req.email)
+    req_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    req_account_id = _clean_account_id(req.account_id)
+    if not req_phone and _looks_like_phone(req_account_id):
+        req_phone = req_account_id
 
-    if bound_email_db and req_email and bound_email_db != req_email:
+    if bound_email_db and req_email and bound_email_db.strip().lower() != req_email:
         crud.log_event(
             db=db, event_type="CODE_ACTIVATION_FAILED", result="failed",
             message="محاولة تفعيل كود مرتبط بإيميل آخر",
@@ -729,7 +839,7 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
             "code": code_clean,
         }
 
-    if bound_phone_db and req_phone and bound_phone_db != req_phone:
+    if bound_phone_db and req_phone and _phone_digits(bound_phone_db) != _phone_digits(req_phone):
         crud.log_event(
             db=db, event_type="CODE_ACTIVATION_FAILED", result="failed",
             message="محاولة تفعيل كود مرتبط برقم آخر",
@@ -742,18 +852,27 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
             "code": code_clean,
         }
 
-    if account_id_db and req.account_id and account_id_db != req.account_id.strip().lower():
-        crud.log_event(
-            db=db, event_type="CODE_ACTIVATION_FAILED", result="failed",
-            message="محاولة تفعيل كود مرتبط بحساب آخر",
-            account_id=req.account_id, code=code_clean,
-            used_by_user_id=req.user_id, used_ip=req.public_ip,
+    if account_id_db and req_account_id:
+        same_acct = (
+            account_id_db.strip().lower() == req_account_id.lower()
+            or (
+                _looks_like_phone(account_id_db)
+                and _looks_like_phone(req_account_id)
+                and _phone_digits(account_id_db) == _phone_digits(req_account_id)
+            )
         )
-        return {
-            "valid": False, "is_active": False, "is_subscribed": False,
-            "message": "الكود مستخدم من حساب آخر",
-            "code": code_clean,
-        }
+        if not same_acct:
+            crud.log_event(
+                db=db, event_type="CODE_ACTIVATION_FAILED", result="failed",
+                message="محاولة تفعيل كود مرتبط بحساب آخر",
+                account_id=req_account_id, code=code_clean,
+                used_by_user_id=req.user_id, used_ip=req.public_ip,
+            )
+            return {
+                "valid": False, "is_active": False, "is_subscribed": False,
+                "message": "الكود مستخدم من حساب آخر",
+                "code": code_clean,
+            }
 
     if (bound_user and bound_user != req.user_id
             and not account_id_db
@@ -762,7 +881,7 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
         crud.log_event(
             db=db, event_type="CODE_ACTIVATION_FAILED", result="failed",
             message="محاولة تفعيل كود مرتبط بجهاز آخر",
-            account_id=req.account_id, code=code_clean,
+            account_id=req_account_id, code=code_clean,
             used_by_user_id=req.user_id, used_ip=req.public_ip,
         )
         return {
@@ -777,16 +896,19 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
     if not expires_ms and duration_minutes:
         expires_ms = started_ms + (duration_minutes * 60 * 1000)
 
-    recovery_hash = None
-    if req.recovery_secret:
-        recovery_hash = _hash_secret(req.recovery_secret)
-
+    recovery_hash = _clean_recovery_hash(req.recovery_secret_hash, req.recovery_secret)
     effective_status = current_status if current_status == "suspended" else "active"
+    effective_account_id = req_account_id or req_phone or req_email
+    effective_account_type = (
+        req.account_type.strip().lower()
+        if req.account_type and req.account_type.strip().lower() not in ("", "pending")
+        else ("phone" if req_phone else ("email" if req_email else None))
+    )
 
     db.execute(text("""
         UPDATE subscription_codes SET
-            account_id = COALESCE(NULLIF(account_id, ''), :account_id),
-            account_type = COALESCE(NULLIF(account_type, ''), :account_type),
+            account_id = COALESCE(NULLIF(NULLIF(account_id, ''), 'pending'), :account_id),
+            account_type = COALESCE(NULLIF(NULLIF(account_type, ''), 'pending'), :account_type),
             recovery_secret_hash = COALESCE(NULLIF(recovery_secret_hash, ''), :recovery_hash),
             bound_user_id = :user_id,
             current_user_id = :user_id,
@@ -794,10 +916,10 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
             bound_email = COALESCE(NULLIF(bound_email, ''), :bound_email),
             bound_phone = COALESCE(NULLIF(bound_phone, ''), :bound_phone),
             bound_email_verified_at = CASE
-                WHEN bound_email IS NULL AND :bound_email IS NOT NULL
+                WHEN (bound_email IS NULL OR bound_email = '') AND :bound_email IS NOT NULL
                 THEN :now_ms ELSE bound_email_verified_at END,
             bound_phone_verified_at = CASE
-                WHEN bound_phone IS NULL AND :bound_phone IS NOT NULL
+                WHEN (bound_phone IS NULL OR bound_phone = '') AND :bound_phone IS NOT NULL
                 THEN :now_ms ELSE bound_phone_verified_at END,
             binding_method = COALESCE(
                 NULLIF(binding_method, ''),
@@ -835,14 +957,14 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
             updated_at = NOW()
         WHERE code = :code
     """), {
-        **req.model_dump(exclude={"bound_email", "bound_phone"}),
+        **req.model_dump(exclude={"bound_email", "bound_phone", "email", "phone", "account_id", "account_type", "recovery_secret_hash"}),
         "code": code_clean,
         "now_ms": now_ms,
         "expires_ms": expires_ms,
         "duration_minutes": duration_minutes,
         "plan_label": plan_label,
-        "account_id": (req.account_id.strip().lower() if req.account_id else None),
-        "account_type": req.account_type,
+        "account_id": effective_account_id,
+        "account_type": effective_account_type,
         "recovery_hash": recovery_hash,
         "bound_email": req_email,
         "bound_phone": req_phone,
@@ -853,7 +975,7 @@ def activate(req: ActivateRequest, db: Session = Depends(get_db)):
     crud.log_event(
         db=db, event_type="CODE_ACTIVATED", result="success",
         message="تفعيل كود اشتراك بنجاح",
-        account_id=req.account_id or req_email or req_phone,
+        account_id=effective_account_id,
         code=code_clean,
         used_by_user_id=req.user_id, used_ip=req.public_ip,
         device_model=req.device_model, network_type=req.network_type,
@@ -891,6 +1013,18 @@ def verify(req: VerifyRequest, db: Session = Depends(get_db)):
             "code": code_clean,
         }
 
+    req_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    req_email = _clean_email(req.bound_email) or _clean_email(req.email)
+    req_account_id = _clean_account_id(req.account_id)
+    if not req_phone and _looks_like_phone(req_account_id):
+        req_phone = req_account_id
+    req_account_type = (
+        req.account_type.strip().lower()
+        if req.account_type and req.account_type.strip().lower() not in ("", "pending")
+        else ("phone" if req_phone else ("email" if req_email else None))
+    )
+    recovery_hash = _clean_recovery_hash(req.recovery_secret_hash)
+
     db.execute(text("""
         UPDATE subscription_codes SET
             last_seen = NOW(),
@@ -898,6 +1032,11 @@ def verify(req: VerifyRequest, db: Session = Depends(get_db)):
             public_ip = :ip,
             local_ip = :lip,
             device_model = :dm,
+            bound_phone = COALESCE(NULLIF(bound_phone, ''), :bound_phone),
+            bound_email = COALESCE(NULLIF(bound_email, ''), :bound_email),
+            account_id = COALESCE(NULLIF(NULLIF(account_id, ''), 'pending'), :account_id),
+            account_type = COALESCE(NULLIF(NULLIF(account_type, ''), 'pending'), :account_type),
+            recovery_secret_hash = COALESCE(NULLIF(recovery_secret_hash, ''), :recovery_hash),
             subscription_started_at = COALESCE(:req_started, subscription_started_at),
             subscription_expires_at = COALESCE(:req_expires, subscription_expires_at),
             remaining_minutes = COALESCE(:req_remaining, remaining_minutes),
@@ -909,6 +1048,11 @@ def verify(req: VerifyRequest, db: Session = Depends(get_db)):
         "ip": req.public_ip,
         "lip": req.local_ip,
         "dm": req.device_model,
+        "bound_phone": req_phone,
+        "bound_email": req_email,
+        "account_id": req_account_id or req_phone or req_email,
+        "account_type": req_account_type,
+        "recovery_hash": recovery_hash,
         "code": code_clean,
         "now_ms": now_ms,
         "req_started": req.subscription_started_at,
@@ -983,6 +1127,10 @@ def review_request(req: ReviewRequest, db: Session = Depends(get_db)):
     code = f"REV-{_uuid.uuid4().hex[:12].upper()}"
     now_ms = _now_ms()
 
+    req_phone = _clean_phone(req.bound_phone) or _clean_phone(req.phone)
+    req_account_id = _clean_account_id(req.account_id) or req_phone
+    req_account_type = req.account_type or ("phone" if req_phone else None)
+
     db.execute(text("""
         INSERT INTO subscription_codes (
             code, plan_label, is_subscribed, is_active, is_trial, is_lifetime,
@@ -994,7 +1142,7 @@ def review_request(req: ReviewRequest, db: Session = Depends(get_db)):
             public_ip, local_ip, location_info, device_model,
             os_version, network_type, saved_contacts_count,
             app_version, first_seen, last_seen,
-            account_id, account_type, account_status, restore_count,
+            account_id, account_type, bound_phone, account_status, restore_count,
             identity_version, last_seen_epoch_ms
         ) VALUES (
             :code, 'طلب مراجعة', FALSE, FALSE, FALSE, FALSE,
@@ -1006,14 +1154,16 @@ def review_request(req: ReviewRequest, db: Session = Depends(get_db)):
             :public_ip, :local_ip, :location_info, :device_model,
             NULL, NULL, :saved_contacts_count,
             NULL, NOW(), NOW(),
-            :account_id, :account_type, 'active', 0,
+            :account_id, :account_type, :bound_phone, 'active', 0,
             1, :now_ms
         )
     """), {
-        **req.model_dump(),
+        **req.model_dump(exclude={"account_id", "account_type", "bound_phone"}),
         "code": code,
         "notes": req.notes or "طلب مراجعة",
-        "account_id": (req.account_id.strip().lower() if req.account_id else None),
+        "account_id": req_account_id,
+        "account_type": req_account_type,
+        "bound_phone": req_phone,
         "now_ms": now_ms,
     })
     db.commit()
@@ -1025,6 +1175,9 @@ def review_request(req: ReviewRequest, db: Session = Depends(get_db)):
         "status": "review_requested",
         "message": "تم استلام طلبك، سيتم مراجعته قريباً",
         "code": code,
+        "phone": req_phone,
+        "bound_phone": req_phone,
+        "account_id": req_account_id,
     }
 
 
@@ -1109,7 +1262,7 @@ def request_recovery_code(req: RecoveryCodeRequestBody, db: Session = Depends(ge
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ استعادة الهوية بعد الفورمات (عبر الإيميل/الجوال)
+#  ⭐ استعادة الهوية بعد الفورمات (عبر رقم الجوال + كود الاستعادة)
 # ═══════════════════════════════════════════════════════════════════
 
 @router.post(
@@ -1119,16 +1272,17 @@ def request_recovery_code(req: RecoveryCodeRequestBody, db: Session = Depends(ge
 )
 def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db)):
     """
-    الخطوة 1: البحث عن الهوية القديمة عبر الإيميل أو الجوال.
-    - إن وُجد → يعيد بيانات الاشتراك + confirm_token (صالح 5 دقائق).
+    الخطوة 1: البحث عن الهوية القديمة عبر رقم الجوال (مع تطبيع الصيغة).
+    - إن وُجد → يعيد بيانات الاشتراك + confirm_token + recovery_secret_hash.
     - إن لم يوجد → found=False.
     """
     now_ms = _now_ms()
-    email = (str(req.email).strip().lower() if req.email else None)
-    phone = (req.phone.strip() if req.phone else None)
+    email = _clean_email(req.email)
+    phone = _clean_phone(req.phone) or _clean_phone(req.bound_phone)
+    phone_digits = _phone_digits(phone)
 
-    if not email and not phone:
-        raise HTTPException(status_code=400, detail="يجب إرسال email أو phone")
+    if not email and not phone_digits:
+        raise HTTPException(status_code=400, detail="يجب إرسال رقم الجوال (phone)")
 
     row = db.execute(text("""
         SELECT
@@ -1136,25 +1290,30 @@ def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db))
             subscription_expires_at, expires_at, remaining_minutes,
             bound_user_id, current_user_id, bound_email, bound_phone,
             device_model, user_fullname, account_status, restore_count,
+            recovery_secret_hash,
             is_active, is_subscribed, is_lifetime, duration_minutes
         FROM subscription_codes
         WHERE
-            (bound_email = :email AND :email IS NOT NULL)
-            OR (account_id = :email AND :email IS NOT NULL)
-            OR (bound_phone = :phone AND :phone IS NOT NULL)
-            OR (account_id = :phone AND :phone IS NOT NULL)
+            (:phone_digits != '' AND REPLACE(REPLACE(REPLACE(COALESCE(bound_phone, ''), '+', ''), ' ', ''), '-', '') = :phone_digits)
+            OR (:phone_digits != '' AND REPLACE(REPLACE(REPLACE(COALESCE(account_id, ''), '+', ''), ' ', ''), '-', '') = :phone_digits)
+            OR (:email IS NOT NULL AND LOWER(COALESCE(bound_email, '')) = :email)
+            OR (:email IS NOT NULL AND LOWER(COALESCE(account_id, '')) = :email)
         ORDER BY updated_at DESC
         LIMIT 1
-    """), {"email": email, "phone": phone}).fetchone()
+    """), {"email": email, "phone_digits": phone_digits}).fetchone()
 
     if not row:
         return RecoverIdentityResponse(
             found=False,
-            message="لم يتم العثور على حساب مرتبط بهذا الإيميل/الجوال",
+            message="لم يتم العثور على حساب مرتبط برقم الجوال هذا",
         )
 
     m = dict(row._mapping)
     old_user_id = m.get("bound_user_id") or m.get("current_user_id")
+    recovery_hash = m.get("recovery_secret_hash")
+    effective_phone = m.get("bound_phone") or (
+        m.get("account_id") if _looks_like_phone(m.get("account_id")) else None
+    )
 
     if not old_user_id:
         return RecoverIdentityResponse(
@@ -1169,14 +1328,18 @@ def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db))
             old_user_id=old_user_id,
             account_id=m.get("account_id"),
             account_type=m.get("account_type"),
+            account_status=m.get("account_status"),
             plan_label=m.get("plan_label"),
             subscription_expires_at=m.get("subscription_expires_at") or m.get("expires_at"),
             remaining_minutes=m.get("remaining_minutes"),
             device_model=m.get("device_model"),
             user_fullname=m.get("user_fullname"),
             bound_email=m.get("bound_email"),
-            bound_phone=m.get("bound_phone"),
+            bound_phone=effective_phone,
             restore_count=m.get("restore_count") or 0,
+            recovery_secret_hash=recovery_hash,
+            has_recovery_code=bool(recovery_hash),
+            recovery_configured=bool(recovery_hash),
         )
 
     raw_token = secrets.token_urlsafe(24)
@@ -1210,20 +1373,24 @@ def recover_identity(req: RecoverIdentityRequest, db: Session = Depends(get_db))
 
     return RecoverIdentityResponse(
         found=True,
-        message="تم العثور على حسابك. هل توافق على استعادة الهوية القديمة ومزامنة البيانات؟",
+        message="تم العثور على حسابك. يرجى إدخال كود الاستعادة لتأكيد الملكية.",
         old_user_id=old_user_id,
         account_id=m.get("account_id"),
         account_type=m.get("account_type"),
+        account_status=m.get("account_status"),
         plan_label=m.get("plan_label"),
         subscription_expires_at=m.get("subscription_expires_at") or m.get("expires_at"),
         remaining_minutes=m.get("remaining_minutes"),
         device_model=m.get("device_model"),
         user_fullname=m.get("user_fullname"),
         bound_email=m.get("bound_email"),
-        bound_phone=m.get("bound_phone"),
+        bound_phone=effective_phone,
         restore_count=m.get("restore_count") or 0,
         confirm_token=raw_token,
         confirm_expires_at=expires_at,
+        recovery_secret_hash=recovery_hash,
+        has_recovery_code=bool(recovery_hash),
+        recovery_configured=bool(recovery_hash),
     )
 
 
@@ -1237,11 +1404,7 @@ def confirm_recover_identity(
     db: Session = Depends(get_db),
 ):
     """
-    الخطوة 2: تأكيد الاستعادة بعد موافقة المستخدم.
-    - يتحقق من confirm_token (hash + expiry).
-    - يحدّث current_user_id إلى المعرف الجديد.
-    - يحتفظ بـ bound_user_id القديم.
-    - يعيد البيانات الكاملة للمزامنة.
+    الخطوة 2: تأكيد الاستعادة بعد التحقق من confirm_token ومطابقة recovery_secret_hash.
     """
     now_ms = _now_ms()
 
@@ -1277,7 +1440,8 @@ def confirm_recover_identity(
     sub_row = db.execute(text("""
         SELECT code, account_id, account_status, bound_user_id, current_user_id,
                subscription_expires_at, expires_at, remaining_minutes,
-               plan_label, is_active, is_subscribed, is_lifetime
+               plan_label, recovery_secret_hash,
+               is_active, is_subscribed, is_lifetime
         FROM subscription_codes
         WHERE code = :code
     """), {"code": code}).fetchone()
@@ -1286,6 +1450,24 @@ def confirm_recover_identity(
         raise HTTPException(status_code=404, detail="الحساب غير موجود")
 
     m = dict(sub_row._mapping)
+    stored_hash = (m.get("recovery_secret_hash") or "").strip().lower()
+    entered_hash = _clean_recovery_hash(req.recovery_secret_hash, req.recovery_secret)
+
+    if not stored_hash:
+        raise HTTPException(
+            status_code=400,
+            detail="لا يتوفر كود استعادة مسجّل لهذا الحساب في قاعدة البيانات",
+        )
+    if not entered_hash:
+        raise HTTPException(
+            status_code=400,
+            detail="يجب إرسال كود الاستعادة للتحقق من الملكية",
+        )
+    if not hmac.compare_digest(entered_hash, stored_hash):
+        raise HTTPException(
+            status_code=400,
+            detail="كود الاستعادة غير صحيح",
+        )
 
     db.execute(text("""
         UPDATE subscription_codes SET
@@ -1372,6 +1554,8 @@ def confirm_recover_identity(
         remaining_minutes=m.get("remaining_minutes"),
         plan_label=m.get("plan_label"),
         synced=True,
+        recovery_verified=True,
+        recovery_secret_hash=stored_hash,
     )
 
 
