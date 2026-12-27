@@ -13,7 +13,9 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy import text
 from typing import List, Optional
+import asyncio
 import secrets
 import string
 import io
@@ -22,6 +24,7 @@ import csv
 from . import schemas, crud, crud_contacts
 from .database import get_db, init_db, check_db_connection
 from .routers import mobile_api, admin
+from .models import Subscription as SubscriptionModel
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -33,7 +36,14 @@ async def lifespan(app: FastAPI):
     ok = init_db(max_retries=3, delay=2)
     if not ok:
         print("⚠️ التطبيق يعمل لكن قاعدة البيانات غير متاحة. راجع /health لمعرفة الحالة.")
-    yield
+    try:
+        yield
+    except asyncio.CancelledError:
+        print("ℹ️ تم إغلاق التطبيق (إشارة إغلاق طبيعية من المنصة).")
+        raise
+    except Exception as e:
+        print(f"⚠️ خطأ أثناء الإغلاق: {e}")
+        raise
 
 
 app = FastAPI(title="لوحة إدارة أكواد الاشتراك", lifespan=lifespan)
@@ -75,10 +85,6 @@ async def db_sqlalchemy_error_handler(request: Request, exc: SQLAlchemyError):
 
 @app.exception_handler(ValueError)
 async def value_error_handler(request: Request, exc: ValueError):
-    """
-    يترجم أخطاء crud (STALE_VERSION / IMMUTABLE_FIELD / already bound ...)
-    إلى JSONResponse ذات رمز مناسب.
-    """
     code = str(exc)
     if code == "STALE_VERSION":
         return JSONResponse(
@@ -152,8 +158,39 @@ def list_subscriptions(skip: int = 0, limit: int = 1000, db: Session = Depends(g
 
 @app.get("/api/subscriptions/check-code/{code}")
 def check_code_exists(code: str, db: Session = Depends(get_db)):
-    exists = crud.get_subscription(db, code) is not None
-    return {"code": code.strip().upper(), "exists": exists}
+    norm = code.strip().upper()
+    exists = crud.get_subscription(db, norm) is not None
+    return {"code": norm, "exists": exists}
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  فحص تكرار المعرّف (account_id)
+# ═══════════════════════════════════════════════════════════════════
+
+@app.get("/api/subscriptions/check-account-id/{account_id}")
+def check_account_id_exists(
+    account_id: str,
+    exclude_code: str = Query(None, description="كود لاستثنائه من الفحص (عند التعديل)"),
+    db: Session = Depends(get_db),
+):
+    """
+    يفحص إن كان المعرّف مرتبطاً بأي كود اشتراك.
+    exclude_code: لاستثناء الكود نفسه عند التعديل.
+    """
+    norm = (account_id or "").strip()
+    if not norm:
+        return {"account_id": "", "exists": False, "code": None}
+
+    q = db.query(SubscriptionModel).filter(SubscriptionModel.account_id == norm)
+    if exclude_code:
+        q = q.filter(SubscriptionModel.code != exclude_code.strip().upper())
+
+    row = q.first()
+    return {
+        "account_id": norm,
+        "exists": row is not None,
+        "code": row.code if row else None,
+    }
 
 
 @app.get("/api/subscriptions/by-user/{user_id}", response_model=schemas.SubscriptionResponse)
@@ -182,17 +219,51 @@ def get_subscription(code: str, db: Session = Depends(get_db)):
 
 @app.post("/api/subscriptions", response_model=schemas.SubscriptionResponse, status_code=201)
 def create_subscription(sub: schemas.SubscriptionCreate, db: Session = Depends(get_db)):
+    # ✅ التحقق من تفرد الكود
     existing = crud.get_subscription(db, sub.code)
     if existing:
         raise HTTPException(
             status_code=409,
             detail=f"الكود '{sub.code.strip().upper()}' موجود مسبقاً",
         )
+
+    # ✅ التحقق من تفرد المعرّف (account_id)
+    if sub.account_id:
+        account_id_norm = sub.account_id.strip()
+        conflict = (
+            db.query(SubscriptionModel)
+            .filter(SubscriptionModel.account_id == account_id_norm)
+            .first()
+        )
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail=f"المعرّف '{account_id_norm}' مرتبط بالفعل بالكود '{conflict.code}'",
+            )
+
     return crud.create_subscription(db, sub)
 
 
 @app.put("/api/subscriptions/{code}", response_model=schemas.SubscriptionResponse)
 def update_subscription(code: str, sub: schemas.SubscriptionUpdate, db: Session = Depends(get_db)):
+    # ✅ التحقق من تفرد المعرّف عند التعديل (باستثناء الكود نفسه)
+    if sub.account_id:
+        account_id_norm = sub.account_id.strip()
+        code_norm = code.strip().upper()
+        conflict = (
+            db.query(SubscriptionModel)
+            .filter(
+                SubscriptionModel.account_id == account_id_norm,
+                SubscriptionModel.code != code_norm,
+            )
+            .first()
+        )
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail=f"المعرّف '{account_id_norm}' مرتبط بالفعل بالكود '{conflict.code}'",
+            )
+
     updated = crud.update_subscription(db, code, sub)
     if not updated:
         raise HTTPException(status_code=404, detail=f"الكود '{code}' غير موجود")
@@ -233,6 +304,150 @@ def regenerate_subscription_code(code: str, db: Session = Depends(get_db)):
     if not updated:
         raise HTTPException(status_code=500, detail="فشل تحديث الكود")
     return updated
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  تبديل كود الاشتراك (نقل كل البيانات + حذف القديم نهائياً)
+# ═══════════════════════════════════════════════════════════════════
+
+@app.post("/api/subscriptions/{old_code}/rename", response_model=schemas.SubscriptionResponse)
+def rename_subscription_full(
+    old_code: str,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """
+    تبديل كود الاشتراك:
+      - التحقق من أن الكود الجديد غير مستخدم.
+      - نقل كل الحقول (بما فيها الربط: bound_phone, account_id, ...) إلى الكود الجديد.
+      - نقل recovery_codes / binding_otps / code_usage_logs إلى الكود الجديد.
+      - حذف الكود القديم نهائياً.
+    Body: { "new_code": "ABC-1234-XYZ9" }
+    """
+    old_norm = (old_code or "").strip().upper()
+    new_norm = (payload.get("new_code") or "").strip().upper()
+
+    if not old_norm:
+        raise HTTPException(status_code=400, detail="الكود القديم مطلوب")
+    if not new_norm:
+        raise HTTPException(status_code=400, detail="الكود الجديد مطلوب")
+    if old_norm == new_norm:
+        raise HTTPException(status_code=400, detail="الكود الجديد مطابق للقديم")
+
+    old_sub = crud.get_subscription(db, old_norm)
+    if not old_sub:
+        raise HTTPException(status_code=404, detail=f"الكود القديم '{old_norm}' غير موجود")
+
+    if crud.get_subscription(db, new_norm) is not None:
+        raise HTTPException(status_code=409, detail=f"الكود الجديد '{new_norm}' مستخدم بالفعل")
+
+    try:
+        # 1) أنشئ صفاً جديداً بنسخ كل الحقول ما عدا code
+        new_row = SubscriptionModel(
+            code=new_norm,
+            plan_label=old_sub.plan_label,
+            is_subscribed=old_sub.is_subscribed,
+            is_active=old_sub.is_active,
+            is_trial=old_sub.is_trial,
+            is_lifetime=old_sub.is_lifetime,
+            duration_minutes=old_sub.duration_minutes,
+            max_contacts=old_sub.max_contacts,
+            used_contacts=old_sub.used_contacts,
+            account_id=old_sub.account_id,
+            account_type=old_sub.account_type,
+            recovery_secret_hash=old_sub.recovery_secret_hash,
+            user_fullname=old_sub.user_fullname,
+            bound_user_id=old_sub.bound_user_id,
+            current_user_id=old_sub.current_user_id,
+            bound_ip=old_sub.bound_ip,
+            account_status=old_sub.account_status,
+            suspended_at=old_sub.suspended_at,
+            restore_requested_at=old_sub.restore_requested_at,
+            last_restored_at=old_sub.last_restored_at,
+            restore_count=old_sub.restore_count,
+            subscription_started_at=old_sub.subscription_started_at,
+            subscription_expires_at=old_sub.subscription_expires_at,
+            remaining_minutes=old_sub.remaining_minutes,
+            activated_at=old_sub.activated_at,
+            expires_at=old_sub.expires_at,
+            notes=old_sub.notes,
+            device_id=old_sub.device_id,
+            android_id=old_sub.android_id,
+            install_uuid=old_sub.install_uuid,
+            public_ip=old_sub.public_ip,
+            local_ip=old_sub.local_ip,
+            location_info=old_sub.location_info,
+            device_model=old_sub.device_model,
+            os_version=old_sub.os_version,
+            network_type=old_sub.network_type,
+            saved_contacts_count=old_sub.saved_contacts_count,
+            free_contacts_used=old_sub.free_contacts_used,
+            free_contacts_limit=old_sub.free_contacts_limit,
+            free_tier_exhausted=old_sub.free_tier_exhausted,
+            app_version=old_sub.app_version,
+            bound_email=old_sub.bound_email,
+            bound_email_verified_at=old_sub.bound_email_verified_at,
+            bound_phone=old_sub.bound_phone,
+            bound_phone_verified_at=old_sub.bound_phone_verified_at,
+            binding_method=old_sub.binding_method,
+            binding_updated_at=old_sub.binding_updated_at,
+            binding_updated_by=old_sub.binding_updated_by,
+            identity_version=old_sub.identity_version,
+            last_seen_epoch_ms=old_sub.last_seen_epoch_ms,
+            first_seen=old_sub.first_seen,
+            last_seen=old_sub.last_seen,
+            created_at=old_sub.created_at,
+            updated_at=old_sub.updated_at,
+        )
+        db.add(new_row)
+        db.flush()
+
+        # 2) انقل recovery_codes إلى الكود الجديد
+        db.execute(
+            text("UPDATE recovery_codes SET code = :new WHERE code = :old"),
+            {"new": new_norm, "old": old_norm},
+        )
+
+        # 3) انقل binding_otps إلى الكود الجديد
+        db.execute(
+            text("UPDATE binding_otps SET code = :new WHERE code = :old"),
+            {"new": new_norm, "old": old_norm},
+        )
+
+        # 4) انقل code_usage_logs إلى الكود الجديد
+        db.execute(
+            text("UPDATE code_usage_logs SET code = :new WHERE code = :old"),
+            {"new": new_norm, "old": old_norm},
+        )
+
+        # 5) احذف الكود القديم
+        db.delete(old_sub)
+        db.commit()
+        db.refresh(new_row)
+
+        # 6) سجل تدقيق
+        try:
+            crud.log_admin_audit(
+                db=db,
+                admin_id="admin_dashboard",
+                action="RENAME_CODE",
+                target_code=new_norm,
+                target_account_id=new_row.account_id,
+                field_name="code",
+                old_value=old_norm,
+                new_value=new_norm,
+                reason="تبديل كود الاشتراك من اللوحة",
+                ip_address=None,
+                metadata_json=None,
+            )
+        except Exception:
+            pass
+
+        return new_row
+
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"فشل تبديل الكود: {str(e)}")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -304,7 +519,6 @@ def get_account_usage_logs(account_id: str, limit: int = 100, db: Session = Depe
 
 @app.post("/api/subscriptions/restore", response_model=schemas.RestoreResponse)
 def restore_subscription(payload: schemas.RestoreRequest, db: Session = Depends(get_db)):
-    """يدعم الطريقتين: recovery_code (جديد) أو recovery_secret (قديم)."""
     if payload.recovery_code:
         result = crud.restore_by_code(
             db=db,
