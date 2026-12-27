@@ -1,9 +1,9 @@
 # ═══════════════════════════════════════════════════════════════════
-#  main.py — النسخة النهائية (الإصدار 3)
+#  main.py — النسخة النهائية (الإصدار 4)
 #  الجديد:
-#   - rename_subscription_full: UPDATE مباشر بدل INSERT/DELETE
-#     (بفضل ON UPDATE CASCADE على FKs)
-#   - فحص مسبق للتعارض قبل rename
+#   - rename_subscription_full: UPDATE مباشر مع fallback
+#     (إذا فشل UPDATE بسبب FK على code_usage_logs، يُستخدم التسلسل الاحتياطي)
+#   - فحص مسبق للتعارض في bound_phone / bound_email / account_id
 #   - معالجات IntegrityError / Exception عامة
 # ═══════════════════════════════════════════════════════════════════
 
@@ -334,7 +334,7 @@ def regenerate_subscription_code(code: str, db: Session = Depends(get_db)):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ تبديل كود الاشتراك — UPDATE مباشر (بفضل ON UPDATE CASCADE)
+#  ⭐ تبديل كود الاشتراك — UPDATE مباشر + fallback
 # ═══════════════════════════════════════════════════════════════════
 
 @app.post("/api/subscriptions/{old_code}/rename", response_model=schemas.SubscriptionResponse)
@@ -346,9 +346,9 @@ def rename_subscription_full(
     """
     تبديل كود الاشتراك:
       - UPDATE مباشر على subscription_codes.code
-      - الجداول المرتبطة (recovery_codes / binding_otps) تتبع تلقائياً
-        بفضل ON UPDATE CASCADE
-      - code_usage_logs: لا يوجد FK عليها، لذا تُنقل يدوياً
+      - recovery_codes / binding_otps تتبع تلقائياً (ON UPDATE CASCADE)
+      - code_usage_logs: إذا كان ON UPDATE CASCADE مطبقاً → يتبع تلقائياً
+        وإلا → يُستخدم fallback (حفظ/حذف/إعادة إدراج)
       - فحص مسبق للتعارض في bound_phone / bound_email / account_id
     Body: { "new_code": "ABC-1234-XYZ9" }
     """
@@ -369,8 +369,7 @@ def rename_subscription_full(
     if crud.get_subscription(db, new_norm) is not None:
         raise HTTPException(status_code=409, detail=f"الكود الجديد '{new_norm}' مستخدم بالفعل")
 
-    # ⭐ فحص مسبق للتعارض في bound_phone / bound_email / account_id
-    # (لأن UPDATE لا يمس هذه الحقول، لكن قد يوجد صف آخر بنفس القيمة)
+    # ⭐ فحص مسبق للتعارض
     if old_sub.bound_phone:
         conflict = db.execute(text("""
             SELECT code FROM subscription_codes
@@ -416,29 +415,51 @@ def rename_subscription_full(
             )
 
     try:
-        # 1) UPDATE الكود مباشرة (لا يمس bound_phone/account_id/bound_email)
-        db.execute(
-            text("UPDATE subscription_codes SET code = :new, updated_at = NOW() WHERE code = :old"),
-            {"new": new_norm, "old": old_norm},
-        )
+        # ⭐ محاولة 1: UPDATE مباشر (يعتمد على ON UPDATE CASCADE)
+        try:
+            db.execute(
+                text("UPDATE subscription_codes SET code = :new, updated_at = NOW() WHERE code = :old"),
+                {"new": new_norm, "old": old_norm},
+            )
+            db.commit()
+        except IntegrityError as fk_err:
+            # ⭐ fallback: FK على code_usage_logs لم يُطبَّق بعد
+            # التسلسل: احفظ logs → احذفها → UPDATE → أعد إدراجها
+            db.rollback()
+            logger.warning("rename: fallback due to FK: %s", fk_err)
 
-        # 2) الجداول المرتبطة بـ FK (recovery_codes, binding_otps) تتبع تلقائياً
-        #    بفضل ON UPDATE CASCADE. لا حاجة لـ UPDATE يدوي.
+            # 1) احفظ صفوف code_usage_logs
+            logs = db.execute(
+                text("SELECT * FROM code_usage_logs WHERE code = :old"),
+                {"old": old_norm},
+            ).fetchall()
+            log_dicts = [dict(r._mapping) for r in logs]
 
-        # 3) code_usage_logs: لا يوجد FK عليها — انقل يدوياً
-        db.execute(
-            text("UPDATE code_usage_logs SET code = :new WHERE code = :old"),
-            {"new": new_norm, "old": old_norm},
-        )
+            # 2) احذفها
+            db.execute(text("DELETE FROM code_usage_logs WHERE code = :old"), {"old": old_norm})
 
-        db.commit()
+            # 3) UPDATE subscription_codes
+            db.execute(
+                text("UPDATE subscription_codes SET code = :new, updated_at = NOW() WHERE code = :old"),
+                {"new": new_norm, "old": old_norm},
+            )
+
+            # 4) أعد إدراجها بالكود الجديد
+            for ld in log_dicts:
+                ld["code"] = new_norm
+                cols = ", ".join(ld.keys())
+                vals = ", ".join(f":{k}" for k in ld.keys())
+                db.execute(text(f"INSERT INTO code_usage_logs ({cols}) VALUES ({vals})"), ld)
+
+            db.commit()
+
         db.expire_all()
 
         new_sub = crud.get_subscription(db, new_norm)
         if not new_sub:
             raise HTTPException(status_code=500, detail="فشل تحديث الكود")
 
-        # 4) سجل تدقيق
+        # سجل تدقيق
         try:
             crud.log_admin_audit(
                 db=db,

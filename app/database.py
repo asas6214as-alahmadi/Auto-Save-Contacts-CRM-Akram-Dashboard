@@ -1,9 +1,9 @@
 # ═══════════════════════════════════════════════════════════════════
-#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 3
+#  database.py — النسخة الكاملة (PostgreSQL) — الإصدار 4
 #  الجديد:
-#   - ON UPDATE CASCADE لـ FK في recovery_codes و binding_otps
-#   - migrations لتوحيد bound_phone (إزالة + والمسافات)
-#   - فهارس فريدة مُطبَّعة على account_id / bound_phone / bound_email
+#   - ON UPDATE CASCADE لـ code_usage_logs_code_fkey
+#   - _dedupe_bound_phone() قبل توحيد bound_phone (يحل UniqueViolation)
+#   - ON UPDATE CASCADE لـ recovery_codes و binding_otps (من الإصدار 3)
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -137,7 +137,7 @@ _SUBSCRIPTION_COLUMN_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ترحيلات code_usage_logs
+#  ترحيلات code_usage_logs — ⭐ ON UPDATE CASCADE
 # ═══════════════════════════════════════════════════════════════════
 
 _USAGE_LOG_COLUMN_MIGRATIONS = [
@@ -154,6 +154,14 @@ _USAGE_LOG_COLUMN_MIGRATIONS = [
     "CREATE INDEX IF NOT EXISTS idx_usage_account_time ON code_usage_logs(account_id, used_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_usage_type_time ON code_usage_logs(event_type, used_at DESC)",
     "ALTER TABLE code_usage_logs ALTER COLUMN code DROP NOT NULL",
+
+    # ⭐ إضافة ON UPDATE CASCADE للـ FK
+    "ALTER TABLE code_usage_logs DROP CONSTRAINT IF EXISTS code_usage_logs_code_fkey",
+    """
+    ALTER TABLE code_usage_logs ADD CONSTRAINT code_usage_logs_code_fkey
+    FOREIGN KEY (code) REFERENCES subscription_codes(code)
+    ON DELETE SET NULL ON UPDATE CASCADE
+    """,
 ]
 
 
@@ -216,7 +224,6 @@ _RECOVERY_CODES_MIGRATIONS = [
         max_attempts INT NOT NULL DEFAULT 5
     )
     """,
-    # ⭐ ترحيل FK القديم (ON DELETE CASCADE فقط) إلى ON UPDATE CASCADE
     "ALTER TABLE recovery_codes DROP CONSTRAINT IF EXISTS recovery_codes_code_fkey",
     """
     ALTER TABLE recovery_codes ADD CONSTRAINT recovery_codes_code_fkey
@@ -248,7 +255,6 @@ _BINDING_OTPS_MIGRATIONS = [
         max_attempts INT NOT NULL DEFAULT 5
     )
     """,
-    # ⭐ ترحيل FK القديم
     "ALTER TABLE binding_otps DROP CONSTRAINT IF EXISTS binding_otps_code_fkey",
     """
     ALTER TABLE binding_otps ADD CONSTRAINT binding_otps_code_fkey
@@ -290,9 +296,63 @@ _ADMIN_AUDIT_MIGRATIONS = [
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  ⭐ ترحيل توحيد bound_phone — يمنع التعارضات المستقبلية
-#  يحوّل '772920748' → '+967772920748' (افتراضي اليمن)
-#  ويحذف '+' والمسافات والشرطات قبل المقارنة
+#  ⭐ dedupe bound_phone — يحل UniqueViolation قبل التوحيد
+#  الاستراتيجية: الاحتفاظ بالصف الأقدم، وإفراغ bound_phone من الباقي
+#  (لا حذف صفوف — فقط إزالة الربط المكرر)
+# ═══════════════════════════════════════════════════════════════════
+
+def _dedupe_bound_phone() -> bool:
+    """
+    يفحص التكرارات في bound_phone (بعد التطبيع).
+    عند وجود تكرار:
+      - يحتفظ بالصف الأقدم (created_at الأصغر) كما هو.
+      - يفرّغ bound_phone من الصفوف الأخرى (bound_phone = NULL).
+    هذا يحل UniqueViolation دون حذف أي اشتراك.
+    """
+    if engine is None:
+        return False
+    try:
+        with engine.connect() as conn:
+            duplicates = conn.execute(text("""
+                SELECT REGEXP_REPLACE(bound_phone, '[^0-9]', '', 'g') AS norm,
+                       ARRAY_AGG(code ORDER BY created_at ASC, code ASC) AS codes
+                FROM subscription_codes
+                WHERE bound_phone IS NOT NULL AND bound_phone <> ''
+                GROUP BY 1
+                HAVING COUNT(*) > 1
+            """)).fetchall()
+
+            if not duplicates:
+                logger.info("✅ لا توجد تكرارات في bound_phone")
+                return True
+
+            for norm, codes in duplicates:
+                keep_code = codes[0]
+                to_clear = codes[1:]
+                logger.warning(
+                    f"⚠️ تكرار bound_phone '{norm}': الاحتفاظ بـ '{keep_code}'، "
+                    f"إفراغ bound_phone من: {to_clear}"
+                )
+                for code in to_clear:
+                    conn.execute(text("""
+                        UPDATE subscription_codes
+                        SET bound_phone = NULL,
+                            bound_phone_verified_at = NULL,
+                            updated_at = NOW()
+                        WHERE code = :c
+                    """), {"c": code})
+                    conn.commit()
+                    logger.info(f"🧹 أُفرغ bound_phone من الصف: {code}")
+
+            logger.info("✅ dedupe bound_phone")
+            return True
+    except Exception as e:
+        logger.error(f"❌ فشل dedupe bound_phone: {e}")
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  ⭐ ترحيل توحيد bound_phone (بعد dedupe)
 # ═══════════════════════════════════════════════════════════════════
 
 _PHONE_NORMALIZATION_MIGRATIONS = [
@@ -472,17 +532,19 @@ def init_db(max_retries: int = 10, delay: int = 3) -> bool:
                 logger.info("✅ تم الاتصال بقاعدة البيانات وإنشاء الجداول")
 
                 # ترتيب التنفيذ مهم:
-                # 1) أعمدة subscription_codes أولاً (لأن الفهارس تعتمد عليها)
+                # 1) أعمدة subscription_codes أولاً
                 _ensure_subscription_columns()
-                # 2) توحيد الأرقام قبل إنشاء الفهارس الفريدة المُطبَّعة
+                # 2) dedupe bound_phone قبل التوحيد (يحل UniqueViolation)
+                _dedupe_bound_phone()
+                # 3) توحيد bound_phone
                 _normalize_phones()
-                # 3) بقية الجداول
+                # 4) بقية الجداول
                 _ensure_usage_log_columns()
                 _ensure_contacts_table()
                 _ensure_recovery_codes_table()
                 _ensure_binding_otps_table()
                 _ensure_admin_audit_table()
-                # 4) backfill
+                # 5) backfill
                 _backfill_data()
 
                 return True
